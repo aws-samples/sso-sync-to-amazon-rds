@@ -17,6 +17,19 @@ def handler(event, context):
         logger.info("Missing target event bus in ENV")
         raise ValueError("Target bus not specified")
 
+    # identitystore DeleteGroupMembership events identify the membership
+    # only by its ID - the target function resolves user and role from the
+    # membership records it stored at creation time
+    if event['detail']['eventName'] == 'DeleteGroupMembership':
+        modified_event = {
+            "membership_id": event['detail']['requestParameters']['membershipId'],
+            "event_type": 'DeleteGroupMembership'
+        }
+        publish_event(modified_event, target_bus)
+        logger.info("Forwarded delete event for membership id %s",
+                    modified_event["membership_id"])
+        return {"status": "Success"}
+
     # One specific group will trigger RDS user creation
     user_id = get_user_id(event['detail'])
 

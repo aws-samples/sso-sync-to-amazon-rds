@@ -159,6 +159,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
       actions: [
         "identitystore:DescribeUser", // To get username
         "identitystore:IsMemberInGroups", // To check group membership
+        "identitystore:GetGroupMembershipId", // To track memberships for API-driven deletions
       ],
       resources: [
         "arn:aws:identitystore:::user/*",
@@ -186,6 +187,45 @@ export class EventBridgeSSOLambda extends cdk.Stack {
     createSSOUserRule.addTarget(forwardCreateFuncTarget);
     deleteSSOUserRule.addTarget(forwardDeleteFuncTarget);
     removeSSOUserFromGroupoRule.addTarget(forwardDeleteFuncTarget);
+
+    /* The rules above only match sso-directory events, which are emitted by
+       console and SCIM operations. Changes made through the public
+       identitystore API (CLI, SDK, Terraform) are logged with a different
+       event source and names, so they need their own rules. */
+    const createIdsApiRule = new Rule(this, "CreateGroupMembershipApiRule", {
+      description:
+        "Add RDS user when a membership is created via the identitystore API",
+      eventPattern: {
+        source: ["aws.identitystore"],
+        detail: {
+          eventSource: ["identitystore.amazonaws.com"],
+          eventName: ["CreateGroupMembership"],
+          requestParameters: {
+            groupId: groupIDs, // Only matches a specific set of groups
+          },
+        },
+      },
+      eventBus: defaultBus,
+    });
+    createIdsApiRule.addTarget(forwardCreateFuncTarget);
+
+    /* DeleteGroupMembership events carry only a membershipId (no group or
+       user), so they cannot be filtered by group here; the target function
+       resolves the membership from its DynamoDB records and ignores
+       memberships it doesn't know. */
+    const deleteIdsApiRule = new Rule(this, "DeleteMembershipOrUserApiRule", {
+      description:
+        "Remove RDS role or user when a membership or user is deleted via the identitystore API",
+      eventPattern: {
+        source: ["aws.identitystore"],
+        detail: {
+          eventSource: ["identitystore.amazonaws.com"],
+          eventName: ["DeleteGroupMembership", "DeleteUser"],
+        },
+      },
+      eventBus: defaultBus,
+    });
+    deleteIdsApiRule.addTarget(forwardDeleteFuncTarget);
 
     // Allow Lambda to put events
     ssoBus.grantPutEventsTo(forwardCreateFunction);

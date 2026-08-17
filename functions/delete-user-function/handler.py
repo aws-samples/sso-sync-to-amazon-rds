@@ -8,6 +8,11 @@ DB_CONN = None
 DB_ENGINE = None
 DDB_TABLE = None
 
+# Key prefix for membership lookup items in the mapping table. They allow
+# identitystore DeleteGroupMembership events (which carry only a membership
+# ID) to be resolved back to a user and role.
+MEMBERSHIP_KEY = 'm#{}'
+
 def handler(event, context):
     """Handler function, entry point for Lambda"""
 
@@ -17,15 +22,10 @@ def handler(event, context):
 
     details = event['detail']
 
-    # One specific group will trigger RDS user creation
     user_id = details.get("user_id")
-
-    # User does not exist or not in the specified group ID
-    if user_id is None:
-        logger.info("User doesn't belong to the specified group, skipping")
-        return {"status": "Success"}
-
     event_name = details.get("event_type")
+    role_name = details.get("role_name")
+    membership_id = details.get("membership_id")
 
     # Event type is required
     if event_name is None:
@@ -37,8 +37,26 @@ def handler(event, context):
     if DDB_TABLE is None:
         DDB_TABLE = connection_manager.get_ddb_table()
 
+    # Membership-only events (identitystore DeleteGroupMembership) resolve
+    # to a user and role through the lookup item written at creation time;
+    # from there they are handled exactly like RemoveMemberFromGroup
+    if user_id is None and membership_id:
+        m_item = get_item(MEMBERSHIP_KEY.format(membership_id), DDB_TABLE)
+        if m_item is None:
+            logger.warning("Membership %s is not tracked by this solution, nothing to delete",
+                           membership_id)
+            return {"status": "Success"}
+        user_id = m_item['targetUserID']
+        role_name = m_item.get('roleName')
+        event_name = 'RemoveMemberFromGroup'
+
+    # User does not exist or not in the specified group ID
+    if user_id is None:
+        logger.info("User doesn't belong to the specified group, skipping")
+        return {"status": "Success"}
+
     # Get user mapping from DynamoDB
-    user_item = get_user_item(user_id, DDB_TABLE)
+    user_item = get_item(user_id, DDB_TABLE)
 
     # Users without a mapping were never provisioned by this solution
     # (e.g. group member that pre-dates the deployment). Nothing to do -
@@ -60,8 +78,7 @@ def handler(event, context):
     # is dropped only when no solution-managed roles remain. Deleting the
     # user in IAM Identity Center always drops the database user.
     if event_name == 'RemoveMemberFromGroup':
-        role_name = details.get("role_name")
-        remaining_roles = revoke_group_role(user_item, role_name, executor)
+        remaining_roles = revoke_group_role(user_item, role_name, executor, DDB_TABLE)
         if remaining_roles:
             logger.info("User %s still holds mapped roles %s, keeping the user",
                         user_name, sorted(remaining_roles))
@@ -69,16 +86,17 @@ def handler(event, context):
             return {"status": "Success"}
         logger.info("No mapped roles left for user %s, dropping the user", user_name)
 
-    # Delete user from SQL DB and DDB
+    # Delete user from SQL DB and DDB (including membership lookup items)
     delete_db_user(user_name, executor)
+    delete_membership_items(user_item, DDB_TABLE)
     delete_user_mapping(user_id, DDB_TABLE)
 
     return {"status": "Success"}
 
-def revoke_group_role(user_item, role_name, executor):
+def revoke_group_role(user_item, role_name, executor, ddb_table):
     """
-    Revokes the role mapped to the group the user was removed from and
-    removes it from the item's roles map.
+    Revokes the role mapped to the group the user was removed from, removes
+    it from the item's roles map and deletes its membership lookup item.
     Returns the roles remaining after revocation (empty dict when the
     user holds no other mapped roles and should be dropped).
     """
@@ -89,8 +107,11 @@ def revoke_group_role(user_item, role_name, executor):
     if role_name and role_name in roles:
         logger.info("Revoking role %s from user %s", role_name, user_name)
         executor.revoke(user_name, role_name, friendly_name="revoke role")
-        del roles[role_name]
+        removed = roles.pop(role_name)
         user_item['roles'] = roles
+        removed_membership = removed.get('membershipId')
+        if removed_membership:
+            delete_item(MEMBERSHIP_KEY.format(removed_membership), ddb_table)
     elif role_name:
         logger.warning("Role %s is not recorded for user %s, skipping revoke",
                        role_name, user_name)
@@ -102,31 +123,52 @@ def revoke_group_role(user_item, role_name, executor):
 
     return roles
 
-def get_user_item(user_id, ddb_table):
+def get_item(key, ddb_table):
     """
-    Returns the user mapping item from DynamoDB table if it exists
+    Returns an item from the DynamoDB table if it exists
     Returns None otherwise
     Raises exceptions on errors
     """
 
-    logger.info("Retrieving user ID %s from DynamoDB", user_id)
+    logger.info("Retrieving key %s from DynamoDB", key)
 
     try:
         resp = ddb_table.get_item(
             Key={
-                'userID': user_id
+                'userID': key
             }
         )
         data = resp['Item']
         logger.info(data)
     except KeyError:
-        logger.warning("User ID %s not found in DDB", user_id)
+        logger.warning("Key %s not found in DDB", key)
         return None
     except Exception as err:
-        raise Exception("Failed to get user mapping from DDB") from err
+        raise Exception("Failed to get item from DDB") from err
 
-    logger.info("Found username %s", data.get('username'))
     return data
+
+def delete_item(key, ddb_table):
+    """
+    Deletes a single item from the DynamoDB table, logging failures without
+    raising (lookup items are best-effort bookkeeping)
+    """
+
+    try:
+        ddb_table.delete_item(Key={'userID': key})
+        logger.info("Deleted item %s from DynamoDB", key)
+    except Exception as err:
+        logger.warning("Failed to delete item %s from DynamoDB: %s", key, err)
+
+def delete_membership_items(user_item, ddb_table):
+    """
+    Deletes all membership lookup items referenced by the user's roles map
+    """
+
+    for role_entry in (user_item.get('roles') or {}).values():
+        membership_id = role_entry.get('membershipId')
+        if membership_id:
+            delete_item(MEMBERSHIP_KEY.format(membership_id), ddb_table)
 
 def delete_db_user(user_name, executor):
     """
@@ -143,7 +185,7 @@ def delete_user_mapping(user_id, ddb_table):
     Raises exceptions on errors
     """
 
-    logger.info("Retrieving user ID %s from DynamoDB", user_id)
+    logger.info("Deleting user ID %s from DynamoDB", user_id)
 
     try:
         ddb_table.delete_item(

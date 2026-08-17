@@ -198,6 +198,12 @@ def upsert_user_mapping(user_id, user_name, role_name, group_id, membership_id, 
         roles[role_name] = entry
         item['roles'] = roles
         ddb_table.put_item(Item=item)
+        # Membership lookup item: lets DeleteGroupMembership events (which
+        # only carry a membership ID) resolve back to this user and role
+        if membership_id:
+            ddb_table.put_item(Item={'userID': f'm#{membership_id}',
+                                     'targetUserID': user_id,
+                                     'roleName': role_name})
     except Exception as err:
         logger.error("Failed to save user mapping to DDB")
         logger.error(err)
