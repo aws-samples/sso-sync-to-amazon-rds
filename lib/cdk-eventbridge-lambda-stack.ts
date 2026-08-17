@@ -12,8 +12,9 @@ import { SqsDestination } from 'aws-cdk-lib/aws-lambda-destinations';
 import { Vpc, SecurityGroup, InterfaceVpcEndpoint, InterfaceVpcEndpointService, Port, GatewayVpcEndpoint, GatewayVpcEndpointAwsService } from 'aws-cdk-lib/aws-ec2';
 import { Construct } from 'constructs';
 import { CfnOutput, Duration } from 'aws-cdk-lib';
-import { EventBus, Rule } from 'aws-cdk-lib/aws-events';
+import { EventBus, Rule, Schedule } from 'aws-cdk-lib/aws-events';
 import { Runtime } from 'aws-cdk-lib/aws-lambda';
+import { ImportedIamIdc } from './imported-iam-idc';
 
 interface NewSSOUserProps extends cdk.StackProps {
   onFailureDest: lambda.IDestination | undefined;
@@ -245,6 +246,72 @@ export class NewSSOUserToRDS extends cdk.Stack {
     new cloudwatch.Alarm(this, 'failedEventsAlarm', {
       alarmDescription: 'SSO-to-RDS sync events have been dead-lettered',
       metric: failedEventsQueue.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    /* Reconciliation: scheduled convergence of the database to Identity
+       Center. Provides the initial bulk sync of pre-existing group members
+       and heals drift from missed or failed events. Resolves the identity
+       store at deploy time; in cross-account deployments replace this with
+       a reader role in the Identity Center account. */
+    const identityStoreID = new ImportedIamIdc(this, "importedIdcRds", {
+      TargetRegion: region,
+    }).idcID;
+
+    const reconcileFunction: lambda.Function = new lambda.Function(this, 'reconcileFunction', {
+      memorySize: 256,
+      timeout: Duration.minutes(5),
+      runtime: Runtime.PYTHON_3_12,
+      handler: 'handler.handler',
+      vpc: lambdaVPC,
+      allowPublicSubnet: true, // Not needed with private subnets
+      securityGroups: [lambdaSG],
+      layers: [coreLayer],
+      environment: {
+        RDS_DB_USER: rdsLambdaDBUser,
+        RDS_DB_EP: rdsClusterEPAddr,
+        RDS_DB_PORT: rdsDBPort,
+        RDS_DB_ENGINE: rdsEngine,
+        DDB_TABLE: rdsUserTable.tableName,
+        IDENTITYSTORE_ID: identityStoreID,
+        IAM_IDC_GROUP_NAMES: context.IAM_IDC_GROUP_NAMES,
+      },
+      code: lambda.Code.fromAsset(path.join(__dirname, '../functions/reconcile-function'))
+    });
+
+    rdsUserTable.grantReadWriteData(reconcileFunction);
+    reconcileFunction.role?.attachInlinePolicy(new iam.Policy(this, 'reconcile-rds-db-policy', {
+      statements: [lambdaToRDSConnectPolicy],
+    }));
+    reconcileFunction.role?.attachInlinePolicy(new iam.Policy(this, 'reconcile-identitystore-policy', {
+      statements: [new iam.PolicyStatement({
+        actions: [
+          'identitystore:ListGroups',
+          'identitystore:ListGroupMemberships',
+          'identitystore:DescribeUser',
+        ],
+        resources: [
+          'arn:aws:identitystore:::user/*',
+          'arn:aws:identitystore:::membership/*',
+          'arn:aws:identitystore:::group/*',
+          `arn:aws:identitystore::${accountID}:identitystore/${identityStoreID}`,
+        ],
+      })],
+    }));
+
+    new Rule(this, 'reconcileSchedule', {
+      description: 'Periodic SSO-to-RDS reconciliation',
+      schedule: Schedule.rate(Duration.hours(1)),
+      targets: [new events_targets.LambdaFunction(reconcileFunction, {
+        deadLetterQueue: deliveryDLQ,
+      })],
+    });
+
+    new cloudwatch.Alarm(this, 'reconcileErrorsAlarm', {
+      alarmDescription: 'SSO-to-RDS reconciliation Lambda is failing',
+      metric: reconcileFunction.metricErrors({ period: Duration.minutes(5) }),
       threshold: 1,
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
