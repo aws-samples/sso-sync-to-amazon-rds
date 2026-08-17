@@ -67,6 +67,17 @@ def handler(event, context):
 
     user_name = user_item['username']
 
+    # Fence out stale delete events: async retries of a failed removal can
+    # execute after a newer add has re-provisioned the user, silently
+    # destroying it. A delete older than the user's last sync is ignored.
+    event_time = details.get("event_time")
+    last_sync = user_item.get('lastSyncTime')
+    if event_time and last_sync and event_time < last_sync:
+        logger.warning("Ignoring stale delete event for user %s "
+                       "(event time %s predates last sync %s)",
+                       user_name, event_time, last_sync)
+        return {"status": "Success"}
+
     # Init DB connection if doesn't exist
     if DB_CONN is None:
         DB_CONN, DB_ENGINE = connection_manager.get_db_connection()

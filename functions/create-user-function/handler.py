@@ -93,6 +93,7 @@ def handler(event, context):
                             role_name=role_name,
                             group_id=details.get("group_id"),
                             membership_id=details.get("membership_id"),
+                            event_time=details.get("event_time"),
                             ddb_table=DDB_TABLE)
     # Rollback on error
     except Exception as err:
@@ -177,11 +178,15 @@ def check_if_managed_user(user_id, user_name, ddb_table):
 
     return managed_user
 
-def upsert_user_mapping(user_id, user_name, role_name, group_id, membership_id, ddb_table):
+def upsert_user_mapping(user_id, user_name, role_name, group_id, membership_id,
+                        event_time, ddb_table):
     """
     Creates or updates the user mapping in DynamoDB, recording the granted
     role in the item's roles map:
-        {userID, username, roles: {roleName: {groupId, membershipId?}}}
+        {userID, username, lastSyncTime, roles: {roleName: {groupId, membershipId?}}}
+    lastSyncTime carries the source event's timestamp and is used to fence
+    out stale delete events (e.g. retries of a failed removal that would
+    otherwise run after a newer re-add and destroy the fresh user).
     Raises exception if not successful
     """
 
@@ -191,6 +196,8 @@ def upsert_user_mapping(user_id, user_name, role_name, group_id, membership_id, 
         resp = ddb_table.get_item(Key={'userID': user_id})
         item = resp.get('Item') or {'userID': user_id}
         item['username'] = user_name
+        if event_time:
+            item['lastSyncTime'] = event_time
         roles = item.get('roles') or {}
         entry = {'groupId': group_id or 'unknown'}
         if membership_id:

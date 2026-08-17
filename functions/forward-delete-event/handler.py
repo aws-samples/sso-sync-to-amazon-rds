@@ -23,7 +23,8 @@ def handler(event, context):
     if event['detail']['eventName'] == 'DeleteGroupMembership':
         modified_event = {
             "membership_id": event['detail']['requestParameters']['membershipId'],
-            "event_type": 'DeleteGroupMembership'
+            "event_type": 'DeleteGroupMembership',
+            "event_time": event['detail'].get('eventTime') or event.get('time')
         }
         publish_event(modified_event, target_bus)
         logger.info("Forwarded delete event for membership id %s",
@@ -41,7 +42,8 @@ def handler(event, context):
     event_name = event['detail']['eventName']
     modified_event = {
         "user_id": user_id,
-        "event_type": event_name
+        "event_type": event_name,
+        "event_time": event['detail'].get('eventTime') or event.get('time')
     }
 
     # For group removals, resolve the mapped database role so the target

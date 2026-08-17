@@ -35,7 +35,8 @@ def handler(event, context):
         "role_name": role_name,
         "group_id": event_group_id,
         "membership_id": membership_id,
-        "event_type": event['detail']['eventName']
+        "event_type": event['detail']['eventName'],
+        "event_time": event['detail'].get('eventTime') or event.get('time')
     }
 
     # Send event to the target bus
