@@ -45,6 +45,242 @@ events:
    (IAM-auth login with roles active at connect, selective revocation,
    session-killing drops, and reconciliation).
 
+## Fork changes in detail, with examples
+
+The examples below use a user `jane.doe` (Identity Center user ID
+`44c84468-...`), two Identity Center groups `DBA` and `Analytics` mapped via
+`"IAM_IDC_GROUP_NAMES": "DBA,Analytics"`, and matching pre-created database
+roles.
+
+### 1. Multiple groups per user (PostgreSQL)
+
+**Upstream behavior:** adding a user who already has a database account to a
+second mapped group crashed with `role "jane.doe" already exists`, because
+PostgreSQL has no `CREATE USER IF NOT EXISTS` and the handler always ran
+`CREATE USER`. After three failed attempts the event was dropped and the
+second role was never granted.
+
+**Now:** creation is idempotent and existing managed users take a
+grant-only path.
+
+```
+# jane.doe is already in DBA and synced; add her to Analytics:
+aws identitystore create-group-membership \
+  --identity-store-id d-9067eff6d4 \
+  --group-id <analytics-group-id> \
+  --member-id UserId=44c84468-...
+
+# create-user function log:
+#   User already managed by this solution, granting role only
+#   Granting role Analytics to user jane.doe
+
+-- PostgreSQL result (both roles accumulate):
+SELECT ARRAY(SELECT b.rolname FROM pg_auth_members m
+             JOIN pg_roles b ON m.roleid=b.oid WHERE m.member=r.oid)
+FROM pg_roles r WHERE r.rolname='jane.doe';
+--  {rds_iam,DBA,Analytics}
+```
+
+### 2. Group removal revokes a role instead of dropping the user
+
+**Upstream behavior:** removal from *any* mapped group executed `DROP USER`,
+even when the user was still a member of other mapped groups — one group
+change destroyed all of the user's database access.
+
+**Now:** the DynamoDB mapping records which roles the solution granted:
+
+```
+{ "userID": "44c84468-...", "username": "jane.doe",
+  "lastSyncTime": "2026-08-17T09:00:00Z",
+  "roles": { "DBA":       {"groupId": "...", "membershipId": "..."},
+             "Analytics": {"groupId": "...", "membershipId": "..."} } }
+```
+
+Removal from one group revokes only that group's role; the user is dropped
+only when the last mapped role is removed (or the Identity Center user is
+deleted):
+
+```
+# Remove jane.doe from Analytics (console, SCIM, or API):
+#   delete-user function log:
+#     Revoking role Analytics from user jane.doe
+#     User jane.doe still holds mapped roles ['DBA'], keeping the user
+
+# Remove jane.doe from DBA as well:
+#     Revoking role DBA from user jane.doe
+#     No mapped roles left for user jane.doe, dropping the user
+```
+
+Removal events for users this solution never provisioned (e.g. members that
+pre-date deployment) are now a logged no-op instead of an error:
+
+```
+#   User ID 44c84468-... is not managed by this solution, nothing to delete
+```
+
+### 3. Changes made through the identitystore API sync too
+
+**Upstream behavior:** the EventBridge rules only matched CloudTrail events
+from `sso-directory.amazonaws.com`, which the console and SCIM emit. Changes
+made with the CLI, SDKs, or Terraform are logged as
+`identitystore.amazonaws.com` events (`CreateGroupMembership`,
+`DeleteGroupMembership`, `DeleteUser`) and were silently ignored — the
+database never changed and nothing was logged.
+
+**Now:** additional rules match the identitystore API events. Because
+`DeleteGroupMembership` events carry *only* a membership ID (no user or
+group), the create path records `m#<membershipId>` lookup items in DynamoDB
+(resolving the ID via `GetGroupMembershipId` when the event doesn't carry
+it), and the delete path resolves them back to a user and role:
+
+```
+# This now provisions a database user (it did nothing upstream):
+aws identitystore create-group-membership \
+  --identity-store-id d-9067eff6d4 \
+  --group-id <dba-group-id> --member-id UserId=44c84468-...
+
+# And this revokes the DBA role (membership ID resolved from DynamoDB):
+aws identitystore delete-group-membership \
+  --identity-store-id d-9067eff6d4 --membership-id f4489438-...
+```
+
+### 4. De-provisioning survives owned objects and kicks out live sessions
+
+**Upstream behavior (PostgreSQL):** if the user owned any object,
+`DROP USER` failed with `DependentObjectsStillExist`; after three async
+attempts the event was dropped, leaving an orphaned *active* database
+account for a user who had just been de-provisioned. Open connections also
+survived de-provisioning until the user chose to disconnect.
+
+**Now** the drop sequence is:
+
+```sql
+-- 1. terminate the user's active sessions
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'jane.doe';
+-- 2. take membership of the doomed role (RDS provisioner is not a superuser;
+--    PG16 CREATEROLE grants it ADMIN on created roles, not membership)
+GRANT "jane.doe" TO CURRENT_USER;
+-- 3. hand over/clean up everything the user owns
+REASSIGN OWNED BY "jane.doe" TO CURRENT_USER;
+DROP OWNED BY "jane.doe";
+-- 4. now this cannot fail on dependencies
+DROP USER IF EXISTS "jane.doe";
+```
+
+Observable result: a `psql` session held open by the user terminates with
+`FATAL: terminating connection due to administrator command`, and tables the
+user owned belong to `sso_provisioner` afterwards.
+
+### 5. Stale delete events are fenced out (race fix)
+
+**Upstream behavior (observed live):** a failed removal queues async
+retries. If the user is re-added in the meantime, a *stale retry* runs after
+the re-provisioning and deletes the fresh user — Identity Center says the
+user is in the group, the database has no user, and no alarm fires because
+the stale retry "succeeded".
+
+**Now:** forwarders propagate the CloudTrail `eventTime`, the create path
+stores it as `lastSyncTime`, and the delete path drops anything older:
+
+```
+# Timeline that used to corrupt state:
+#   09:54  RemoveMemberFromGroup fails (user not synced yet) -> retries queued
+#   09:56  AddMemberToGroup re-provisions jane.doe (lastSyncTime = 09:56)
+#   09:57  stale retry of the 09:54 removal arrives ->
+#          Ignoring stale delete event for user jane.doe
+#          (event time 09:54:03Z predates last sync 09:56:45Z)
+```
+
+### 6. Scheduled reconciliation (bulk sync + drift healing)
+
+**Upstream behavior:** the solution was purely event-driven — group members
+that existed before deployment were never synced, and any missed or dropped
+event became permanent drift with no way to detect or repair it.
+
+**Now** an hourly Lambda (also invocable manually) converges the database to
+Identity Center. Group names are resolved to IDs at runtime, memberships are
+paginated, unmanaged database users are never touched:
+
+```
+# Initial onboarding of existing group members / manual heal:
+aws lambda invoke --function-name <stack>-reconcileFunction... out.json
+cat out.json
+# {"ensured": 12, "granted": 3, "revoked": 1, "dropped": 2, "collisions": 0}
+#   ensured    - users verified/created with rds_iam (idempotent)
+#   granted    - roles granted that a membership requires but the DB lacked
+#   revoked    - roles recorded in DynamoDB whose membership disappeared
+#   dropped    - managed users with no remaining mapped membership
+#   collisions - name clashes with unmanaged DB users (logged, skipped)
+```
+
+Reconciliation also stamps `lastSyncTime`, so in-flight stale deletes stay
+fenced (see 5).
+
+### 7. No silent failures
+
+**Upstream behavior:** Lambda targets had no dead-letter queues and, unless
+the optional e-mail notification was configured, an execution that exhausted
+its retries vanished. The notification formatter also crashed on the real
+payload shape and always fell back to dumping the raw event. A username
+collision with a pre-existing database user returned *success*, so the
+Identity Center user silently never received access.
+
+**Now:**
+
+* Executions that exhaust retries land in the SNS notification when
+  configured, otherwise in the `SSO-RDS-Sync-Failed-Events` queue (14-day
+  retention, manual redrive after fixing the cause).
+* EventBridge delivery failures dead-letter to `SSO-RDS-Sync-Delivery-DLQ`.
+* CloudWatch alarms fire on sync-function errors, reconciler errors, and
+  dead-lettered events.
+* Collisions raise and alert. Example notification (formatted fields were
+  previously empty):
+
+```
+Subject: SSO to RDS user sync failed
+
+Event type: AddMemberToGroup
+User/membership: jane.doe
+Failure condition: RetriesExhausted
+Function: arn:aws:lambda:...:function:...-createRDSUserFunction...
+Function error: Unhandled (status code 200)
+
+Error message: Database user jane.doe already exists but is not managed
+by this solution; the Identity Center user will not get database access
+until the collision is resolved
+```
+
+### 8. MySQL parity
+
+**Upstream behavior:** granted MySQL roles were inert — a synced user had to
+run `SET ROLE` after every login before their permissions applied. Dropped
+users kept their open connections. Revoking a role a user didn't hold could
+error.
+
+**Now** (all verified on Aurora MySQL 3):
+
+```sql
+-- grant() activates roles at login:
+GRANT 'Analytics' TO 'jane.doe'@'%';
+SET DEFAULT ROLE ALL TO 'jane.doe'@'%';
+
+-- what the user sees on an IAM-auth login, with no SET ROLE:
+SELECT CURRENT_ROLE();   -- `Analytics`@`%`,`DBA`@`%`
+
+-- revoke() is idempotent:
+REVOKE IF EXISTS 'Analytics' FROM 'jane.doe'@'%';
+
+-- drop() kills sessions first (via information_schema.processlist + KILL),
+-- so an open connection dies with:
+--   ERROR 2013 (HY000): Lost connection to MySQL server during query
+DROP USER IF EXISTS 'jane.doe';
+```
+
+The PostgreSQL-specific `REASSIGN OWNED` step has no MySQL equivalent
+because MySQL drops don't fail on owned objects. Note that MySQL leaves
+objects with a dropped `DEFINER` in place (pre-existing MySQL behavior) —
+review views/procedures defined by de-provisioned users.
+
 Supported database engines:
 * PostgreSQL
 * MySQL
