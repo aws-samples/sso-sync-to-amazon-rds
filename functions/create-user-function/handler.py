@@ -85,16 +85,22 @@ def handler(event, context):
             logger.info("Not safe to rollback. Not deleting the user")
         raise Exception("Failed to grant role") from err
 
-    # Add user mapping to DynamoDB if it doesn't exist
-    if not managed_user:
-        try:
-            create_user_mapping(user_id=user_id, user_name=user_name, ddb_table=DDB_TABLE)
-        # Rollback on error
-        except Exception as err:
+    # Record the mapping and the granted role. Runs for managed users too,
+    # so membership in additional groups accumulates in the roles map and
+    # can later be revoked individually
+    try:
+        upsert_user_mapping(user_id=user_id, user_name=user_name,
+                            role_name=role_name,
+                            group_id=details.get("group_id"),
+                            membership_id=details.get("membership_id"),
+                            ddb_table=DDB_TABLE)
+    # Rollback on error
+    except Exception as err:
+        if safe_to_delete:
             logger.info("Rolling back changes")
             rollback(user_name, executor)
-            logger.error(err)
-            raise Exception("Failed to create user in DynamoDB") from err
+        logger.error(err)
+        raise Exception("Failed to record user mapping in DynamoDB") from err
 
     return {"status": "Success"}
 
@@ -171,21 +177,30 @@ def check_if_managed_user(user_id, user_name, ddb_table):
 
     return managed_user
 
-def create_user_mapping(user_id, user_name, ddb_table):
+def upsert_user_mapping(user_id, user_name, role_name, group_id, membership_id, ddb_table):
     """
-    Creates user ID to username mapping in DynamoDB
-    Manages DDB connections
+    Creates or updates the user mapping in DynamoDB, recording the granted
+    role in the item's roles map:
+        {userID, username, roles: {roleName: {groupId, membershipId?}}}
     Raises exception if not successful
     """
 
-    logger.info("Creating user ID to username mapping in DDB for user %s", user_name)
+    logger.info("Recording role %s for user %s in DDB", role_name, user_name)
 
     try:
-        item = {'userID': user_id, 'username': user_name}
+        resp = ddb_table.get_item(Key={'userID': user_id})
+        item = resp.get('Item') or {'userID': user_id}
+        item['username'] = user_name
+        roles = item.get('roles') or {}
+        entry = {'groupId': group_id or 'unknown'}
+        if membership_id:
+            entry['membershipId'] = membership_id
+        roles[role_name] = entry
+        item['roles'] = roles
         ddb_table.put_item(Item=item)
     except Exception as err:
         logger.error("Failed to save user mapping to DDB")
         logger.error(err)
         raise Exception("Failed to save user mapping to DDB") from err
 
-    logger.info("Successfully created user ID to username mapping")
+    logger.info("Successfully recorded user mapping")

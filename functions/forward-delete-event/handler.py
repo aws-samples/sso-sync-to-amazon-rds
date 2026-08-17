@@ -25,10 +25,19 @@ def handler(event, context):
         logger.info("User doesn't belong to the specified group, skipping")
         return {"status": "Success"}
 
+    event_name = event['detail']['eventName']
     modified_event = {
         "user_id": user_id,
-        "event_type": event['detail']['eventName']
+        "event_type": event_name
     }
+
+    # For group removals, resolve the mapped database role so the target
+    # account can revoke just that role instead of dropping the whole user
+    if event_name == 'RemoveMemberFromGroup':
+        group_id = event['detail']['requestParameters']['groupId']
+        group_ids = json.loads(os.environ.get('IDENTITYSTORE_GROUP_IDS') or '{}')
+        modified_event['group_id'] = group_id
+        modified_event['role_name'] = group_ids.get(group_id)
 
     # Send the event to the target bus
     publish_event(modified_event, target_bus)
