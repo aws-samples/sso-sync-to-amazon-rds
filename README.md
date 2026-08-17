@@ -1,6 +1,42 @@
-# Welcome to SSO sync to Amazon RDS project
+# Welcome to SSO sync to Amazon RDS project (v2 fork)
 
 This solution syncs SSO users from AWS IAM Identity Center to Amazon RDS databases.
+
+## Changes in this fork
+
+This fork hardens the upstream sample for production use. All changes were
+verified end-to-end against Aurora PostgreSQL with real CloudTrail-driven
+events:
+
+1. **Multiple groups per user work on PostgreSQL.** User creation is
+   idempotent and membership in additional groups grants additional roles.
+   Removal from one group revokes only that group's role; the database user
+   is dropped only when the last mapped membership is removed or the user is
+   deleted from Identity Center.
+2. **identitystore API changes sync too.** New EventBridge rules cover
+   `CreateGroupMembership` / `DeleteGroupMembership` / `DeleteUser` from the
+   public identitystore API (CLI, SDK, Terraform), in addition to the
+   console/SCIM (`sso-directory`) events. Membership IDs are tracked in
+   DynamoDB so membership deletions (which carry only a membership ID) can be
+   resolved.
+3. **Robust de-provisioning.** Drops terminate the user's active sessions
+   and reassign owned objects to the provisioner first, so `DROP USER` no
+   longer fails with dependency errors and leaves orphaned active accounts.
+4. **Stale-event fencing.** Delete events older than the user's last
+   successful sync are ignored, closing a race where retried removals could
+   destroy a user re-provisioned moments earlier.
+5. **Scheduled reconciliation.** An hourly Lambda converges the database to
+   Identity Center: initial bulk sync of pre-existing members, healing of
+   missed events, revocation of stale roles, and removal of orphaned managed
+   users. Invoke it manually for onboarding.
+6. **No silent failures.** Executions that exhaust retries land in the SNS
+   notification (now properly formatted) or a `SSO-RDS-Sync-Failed-Events`
+   queue; EventBridge delivery failures dead-letter; CloudWatch alarms cover
+   sync errors and dead letters. Username collisions with unmanaged database
+   users alert instead of silently skipping.
+7. **Hardening.** SQL identifiers are composed safely and validated
+   (identity-provider names are untrusted input); DynamoDB uses on-demand
+   billing with point-in-time recovery.
 
 Supported database engines:
 * PostgreSQL

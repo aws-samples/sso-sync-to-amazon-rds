@@ -89,9 +89,10 @@ export class NewSSOUserToRDS extends cdk.Stack {
     */
     const rdsUserTable = new dynamodb.Table(this, 'ssoUserTable', {
       partitionKey: {name: 'userID', type: dynamodb.AttributeType.STRING},
-      billingMode: dynamodb.BillingMode.PROVISIONED,
-      readCapacity: 2,
-      writeCapacity: 2
+      // On-demand absorbs bulk SCIM churn without throttling; PITR protects
+      // the mapping records the de-provisioning path depends on
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecovery: true,
     });
 
     // Lambda layer with boto3 and db clients for python Function
