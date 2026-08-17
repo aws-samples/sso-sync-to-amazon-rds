@@ -146,9 +146,60 @@ class PGExecutor:
         self.write(query, friendly_name)
 
     def drop(self, user_name: str, friendly_name=""):
+        """
+        Drops the user after terminating its active sessions and handing
+        its owned objects to the provisioner. Without this, DROP USER fails
+        with DependentObjectsStillExist whenever the user created or owns
+        anything, and open connections would outlive de-provisioning.
+        """
         validate_identifier(user_name)
-        query = pgsql.SQL('DROP USER IF EXISTS {};').format(pgsql.Identifier(user_name))
+
+        if self.count_rows(user_name, friendly_name="check user exists") == 0:
+            logger.info("User %s does not exist, nothing to drop", user_name)
+            return
+
+        # Disconnect the user immediately - a dropped user's existing
+        # sessions would otherwise stay alive until they disconnect
+        self.terminate_sessions(user_name)
+
+        # Transfer object ownership to the provisioning user and drop
+        # remaining privileges so DROP USER cannot fail on dependencies.
+        # REASSIGN OWNED requires membership in the source role - on RDS the
+        # provisioner is not a superuser, it only holds ADMIN on roles it
+        # created (PostgreSQL 16 CREATEROLE), so grant itself membership first
+        ident = pgsql.Identifier(user_name)
+        self.write(pgsql.SQL('GRANT {} TO CURRENT_USER;').format(ident),
+                   "grant dropped role to provisioner",
+                   ignore_errors=(pgerrors.UndefinedObject,))
+        self.write(pgsql.SQL('REASSIGN OWNED BY {} TO CURRENT_USER;').format(ident),
+                   "reassign owned objects",
+                   ignore_errors=(pgerrors.UndefinedObject,))
+        self.write(pgsql.SQL('DROP OWNED BY {};').format(ident),
+                   "drop owned privileges",
+                   ignore_errors=(pgerrors.UndefinedObject,))
+
+        query = pgsql.SQL('DROP USER IF EXISTS {};').format(ident)
         self.write(query, friendly_name)
+
+    def terminate_sessions(self, user_name: str) -> None:
+        """
+        Terminates all active backend sessions belonging to the user
+        """
+        query = ("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                 "WHERE usename = %s AND pid <> pg_backend_pid();")
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(query, (user_name,))
+            terminated = cursor.rowcount
+            if terminated > 0:
+                logger.info("Terminated %d active session(s) of user %s",
+                            terminated, user_name)
+        except psycopg2.Error as err:
+            # Best effort - failing to kill sessions must not block the drop
+            logger.warning("Could not terminate sessions of %s: %s",
+                           user_name, str(err).strip())
+        finally:
+            cursor.close()
 
     def write(self, query, friendly_name="", ignore_errors=()) -> None:
         """
