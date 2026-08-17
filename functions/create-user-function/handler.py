@@ -52,20 +52,23 @@ def handler(event, context):
         logger.error("User already exists in the database, but not managed. Exiting")
         return {"status": "Success"}
 
-    # Safe to delete on rollback by default
-    safe_to_delete = True
-    # Not safe to delete if user already exists
-    if user_exists and managed_user:
-        logger.warning("User already exists in the database")
-        safe_to_delete = False
+    # A user that already exists and is managed only needs the new role
+    # granted (e.g. membership in an additional group) - don't recreate it,
+    # and never drop it during rollback
+    fresh_user = not user_exists
+    safe_to_delete = fresh_user
 
-    # Create user in the db
-    try:
-        create_db_user(user_name, executor)
-    except Exception as err:
-        logger.error("Failed to create user in the db")
-        logger.error(err)
-        raise Exception("Failed to create user in the db") from err
+    if user_exists and managed_user:
+        logger.info("User already managed by this solution, granting role only")
+
+    # Create user in the db (only when it doesn't exist yet)
+    if fresh_user:
+        try:
+            create_db_user(user_name, executor)
+        except Exception as err:
+            logger.error("Failed to create user in the db")
+            logger.error(err)
+            raise Exception("Failed to create user in the db") from err
 
     # Grant role to the user
     try:
