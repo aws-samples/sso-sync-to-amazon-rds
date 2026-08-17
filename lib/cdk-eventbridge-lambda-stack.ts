@@ -6,6 +6,9 @@ import { PythonLayerVersion } from '@aws-cdk/aws-lambda-python-alpha';
 import * as events_targets from 'aws-cdk-lib/aws-events-targets';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import { Queue } from 'aws-cdk-lib/aws-sqs';
+import { SqsDestination } from 'aws-cdk-lib/aws-lambda-destinations';
 import { Vpc, SecurityGroup, InterfaceVpcEndpoint, InterfaceVpcEndpointService, Port, GatewayVpcEndpoint, GatewayVpcEndpointAwsService } from 'aws-cdk-lib/aws-ec2';
 import { Construct } from 'constructs';
 import { CfnOutput, Duration } from 'aws-cdk-lib';
@@ -96,6 +99,21 @@ export class NewSSOUserToRDS extends cdk.Stack {
       compatibleRuntimes: [Runtime.PYTHON_3_12]
     });
 
+    /* Failed sync events must never disappear silently. Executions that
+       still fail after retries land in this queue (unless an SNS
+       notification destination is configured), and events EventBridge
+       cannot deliver to the functions land in the delivery DLQ. Both can
+       be redriven manually after the cause is fixed. */
+    const failedEventsQueue = new Queue(this, 'failedEventsQueue', {
+      queueName: 'SSO-RDS-Sync-Failed-Events',
+      retentionPeriod: Duration.days(14),
+    });
+    const deliveryDLQ = new Queue(this, 'deliveryDLQ', {
+      queueName: 'SSO-RDS-Sync-Delivery-DLQ',
+      retentionPeriod: Duration.days(14),
+    });
+    const onFailureDest = props?.onFailureDest ?? new SqsDestination(failedEventsQueue);
+
     /* Lambda function triggered by a IAM IdC user creation
        Creates a new RDS user
        If a new SSO user is in a specific group
@@ -110,7 +128,9 @@ export class NewSSOUserToRDS extends cdk.Stack {
       allowPublicSubnet: true, // Not needed with private subnets
       securityGroups: [lambdaSG],
       layers: [coreLayer],
-      onFailure: props?.onFailureDest,
+      onFailure: onFailureDest,
+      maxEventAge: Duration.hours(1),
+      retryAttempts: 2,
       environment: {
         RDS_DB_USER: rdsLambdaDBUser,
         RDS_DB_EP: rdsClusterEPAddr,
@@ -135,7 +155,9 @@ export class NewSSOUserToRDS extends cdk.Stack {
         allowPublicSubnet: true, // Not needed with private subnets
         securityGroups: [lambdaSG],
         layers: [coreLayer],
-        onFailure: props?.onFailureDest,
+        onFailure: onFailureDest,
+        maxEventAge: Duration.hours(1),
+        retryAttempts: 2,
         environment: {
           RDS_DB_USER: rdsLambdaDBUser,
           RDS_DB_EP: rdsClusterEPAddr,
@@ -196,9 +218,37 @@ export class NewSSOUserToRDS extends cdk.Stack {
     });
 
     // Add Lambda Functions as targets to the respective EventBridge Rules
-    const deleteFunctionTarget = new events_targets.LambdaFunction(deleteRDSUserFunction);
-    createSSOUserRule.addTarget(new events_targets.LambdaFunction(createRDSUserFunction));
+    const deleteFunctionTarget = new events_targets.LambdaFunction(deleteRDSUserFunction, {
+      deadLetterQueue: deliveryDLQ,
+    });
+    createSSOUserRule.addTarget(new events_targets.LambdaFunction(createRDSUserFunction, {
+      deadLetterQueue: deliveryDLQ,
+    }));
     deleteSSOUserRule.addTarget(deleteFunctionTarget);
+
+    // Minimal operational alarms: sync execution failures and dead letters.
+    // Wire alarm actions to your alerting SNS topic as needed.
+    new cloudwatch.Alarm(this, 'createUserErrorsAlarm', {
+      alarmDescription: 'SSO-to-RDS user provisioning Lambda is failing',
+      metric: createRDSUserFunction.metricErrors({ period: Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'deleteUserErrorsAlarm', {
+      alarmDescription: 'SSO-to-RDS user de-provisioning Lambda is failing',
+      metric: deleteRDSUserFunction.metricErrors({ period: Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'failedEventsAlarm', {
+      alarmDescription: 'SSO-to-RDS sync events have been dead-lettered',
+      metric: failedEventsQueue.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
 
     // New VPC interface endpoint for Lambda functions to reach IAM Identity Center Store
     const vpeIDC = new InterfaceVpcEndpoint(this, 'VpcEpIDC', {

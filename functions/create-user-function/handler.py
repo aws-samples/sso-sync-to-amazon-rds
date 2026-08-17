@@ -47,10 +47,15 @@ def handler(event, context):
     if user_exists:
         managed_user = check_if_managed_user(user_id, user_name, DDB_TABLE)
 
-    # If user exists but not managed, don't modify it
+    # If user exists but not managed, don't modify it. This is raised (not
+    # swallowed) so it reaches the failure destination: the Identity Center
+    # user will silently never get database access until an operator
+    # resolves the name collision
     if user_exists and not managed_user:
         logger.error("User already exists in the database, but not managed. Exiting")
-        return {"status": "Success"}
+        raise Exception(f"Database user {user_name} already exists but is not managed "
+                        "by this solution; the Identity Center user will not get "
+                        "database access until the collision is resolved")
 
     # A user that already exists and is managed only needs the new role
     # granted (e.g. membership in an additional group) - don't recreate it,
