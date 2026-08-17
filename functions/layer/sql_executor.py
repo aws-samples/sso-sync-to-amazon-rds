@@ -60,17 +60,51 @@ class MySQLExecutor:
         validate_identifier(role)
         query = f"GRANT '{role}' TO '{user_name}'@'%';"
         self.write(query, friendly_name)
+        # Granted roles are inert in MySQL until activated - make all granted
+        # roles active by default so synced users get their permissions at
+        # login without needing SET ROLE
+        query = f"SET DEFAULT ROLE ALL TO '{user_name}'@'%';"
+        self.write(query, friendly_name)
 
     def revoke(self, user_name: str, role: str, friendly_name="") -> None:
         validate_identifier(user_name)
         validate_identifier(role)
-        query = f"REVOKE '{role}' FROM '{user_name}'@'%';"
+        # IF EXISTS (MySQL 8.0.16+) keeps revocation idempotent, matching
+        # the PostgreSQL path where revoking a non-held role is a no-op
+        query = f"REVOKE IF EXISTS '{role}' FROM '{user_name}'@'%';"
         self.write(query, friendly_name)
 
     def drop(self, user_name: str, friendly_name=""):
         validate_identifier(user_name)
+        # Disconnect the user first - a dropped user's existing sessions
+        # would otherwise stay alive until they disconnect
+        self.terminate_sessions(user_name)
         query = f"DROP USER IF EXISTS '{user_name}';"
         self.write(query, friendly_name)
+
+    def terminate_sessions(self, user_name: str) -> None:
+        """
+        Kills all active sessions belonging to the user (best effort)
+        """
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT id FROM information_schema.processlist WHERE user = %s;",
+                (user_name,))
+            session_ids = [row[0] for row in cursor.fetchall()]
+            for session_id in session_ids:
+                try:
+                    cursor.execute(f"KILL {int(session_id)};")
+                except connector.errors.Error as err:
+                    logger.warning("Could not kill session %s of user %s: %s",
+                                   session_id, user_name, err.msg)
+            if session_ids:
+                logger.info("Terminated %d active session(s) of user %s",
+                            len(session_ids), user_name)
+        except connector.errors.Error as err:
+            logger.warning("Could not enumerate sessions of %s: %s", user_name, err.msg)
+        finally:
+            cursor.close()
 
     def write(self, query: str, friendly_name="") -> None:
         """

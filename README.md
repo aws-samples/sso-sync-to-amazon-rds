@@ -37,6 +37,13 @@ events:
 7. **Hardening.** SQL identifiers are composed safely and validated
    (identity-provider names are untrusted input); DynamoDB uses on-demand
    billing with point-in-time recovery.
+8. **MySQL parity.** All of the above works on Aurora MySQL as well:
+   granted roles are activated via `SET DEFAULT ROLE ALL` (previously synced
+   users got inert roles until they ran `SET ROLE` manually), revocation
+   uses `REVOKE IF EXISTS` for idempotency, and drops kill the user's
+   active sessions first. Verified end-to-end against Aurora MySQL 3
+   (IAM-auth login with roles active at connect, selective revocation,
+   session-killing drops, and reconciliation).
 
 Supported database engines:
 * PostgreSQL
