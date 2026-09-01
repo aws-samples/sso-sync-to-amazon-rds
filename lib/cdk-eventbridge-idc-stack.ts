@@ -9,25 +9,34 @@ import { Duration } from "aws-cdk-lib";
 import { EventBus, Rule } from "aws-cdk-lib/aws-events";
 import { Runtime } from "aws-cdk-lib/aws-lambda";
 import { ImportedIamIdc, ImportedIamIdcGroup } from "./imported-iam-idc";
+import { resourceName } from "./naming";
+
+interface EventBridgeSSOLambdaProps extends cdk.StackProps {
+  // Name prefix for this deployment (empty for the default un-prefixed one)
+  prefix: string;
+  // Target RDS account/region this deployment forwards events to
+  rdsAccountId: string;
+  rdsRegion: string;
+  // Comma-separated IdC group names this deployment routes
+  groupNames: string;
+}
 
 export class EventBridgeSSOLambda extends cdk.Stack {
-  constructor(scope: Construct, id: string, props?: cdk.StackProps) {
+  constructor(scope: Construct, id: string, props: EventBridgeSSOLambdaProps) {
     super(scope, id, props);
 
-    // Get environment to work with, variables are specified in cdk.json
-    const env = process.env.CDK_ENV || "dev";
-    const context = this.node.tryGetContext(env);
+    const { prefix } = props;
 
     // RDS account and region
-    const rdsAccountID = context.RDS_ACCOUNT_ID;
-    const rdsRegion = context.RDS_REGION;
+    const rdsAccountID = props.rdsAccountId;
+    const rdsRegion = props.rdsRegion;
 
     // Identity Center region and account
     const region = cdk.Stack.of(this).region;
     const accountID = cdk.Stack.of(this).account;
 
     // Specify comma separated list of groups or just a single group
-    const groupNames = context.IAM_IDC_GROUP_NAMES.split(",");
+    const groupNames = props.groupNames.split(",");
 
     // Get IAM IdC Store ID
     const identityStoreID = new ImportedIamIdc(this, "importedIdc", {
@@ -61,7 +70,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
 
     // Custom bus for cross-account event routing
     const ssoBus = new EventBus(this, "ssoBus", {
-      eventBusName: "SSO-RDS-Sync-Source",
+      eventBusName: resourceName(prefix, "SSO-RDS-Sync-Source"),
     });
 
     // Default bus rule to match new IAM Identity Center users events
@@ -233,7 +242,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
 
     // DLQ for forward all rule
     const forwardAllDLQ = new Queue(this, 'forwardAllDLQ', {
-      queueName: 'SSO-RDS-Sync-DLQ'
+      queueName: resourceName(prefix, 'SSO-RDS-Sync-DLQ')
     });
 
     // Forward all events to RDS account
@@ -241,7 +250,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
       EventBus.fromEventBusArn(
         this,
         "rdsAccountCustomBus",
-        `arn:aws:events:${rdsRegion}:${rdsAccountID}:event-bus/SSO-RDS-Sync-Target`,
+        `arn:aws:events:${rdsRegion}:${rdsAccountID}:event-bus/${resourceName(prefix, "SSO-RDS-Sync-Target")}`,
       ), {
         deadLetterQueue: forwardAllDLQ
       }

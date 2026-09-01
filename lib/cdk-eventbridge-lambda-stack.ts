@@ -15,35 +15,37 @@ import { CfnOutput, Duration } from 'aws-cdk-lib';
 import { EventBus, Rule, Schedule } from 'aws-cdk-lib/aws-events';
 import { Runtime } from 'aws-cdk-lib/aws-lambda';
 import { ImportedIamIdc } from './imported-iam-idc';
+import { resourceName, ssmPath } from './naming';
 
 interface NewSSOUserProps extends cdk.StackProps {
+  // Name prefix for this deployment (empty for the default un-prefixed one)
+  prefix: string;
+  // Identity Center account allowed to put events on this deployment's bus
+  idcAccountId: string;
+  // Comma-separated IdC group names this deployment reconciles
+  groupNames: string;
   onFailureDest: lambda.IDestination | undefined;
 }
 
 export class NewSSOUserToRDS extends cdk.Stack {
-  constructor(scope: Construct, id: string, props?: NewSSOUserProps) {
+  constructor(scope: Construct, id: string, props: NewSSOUserProps) {
     super(scope, id, props);
 
-    // Get environment to work with, variables are specified in cdk.json
-    const env = process.env.CDK_ENV || "dev";
-    const context = this.node.tryGetContext(env);
+    const { prefix, idcAccountId: idcAccountID } = props;
 
     // RDS, DDB and Lambda account and region
     const accountID = cdk.Stack.of(this).account;
     const region = cdk.Stack.of(this).region;
 
-    // IDC account to allow creating events in RDS account
-    const idcAccountID = context.IDC_ACCOUNT_ID;
-
     // Import values from stack
-    const rdsClusterEPAddr = cdk.Fn.importValue('rdsClusterEPAddr');
-    const dbSgID = cdk.Fn.importValue('dbSgID');
-    const rdsEngine = cdk.Fn.importValue('rdsEngine');
+    const rdsClusterEPAddr = cdk.Fn.importValue(resourceName(prefix, 'rdsClusterEPAddr'));
+    const dbSgID = cdk.Fn.importValue(resourceName(prefix, 'dbSgID'));
+    const rdsEngine = cdk.Fn.importValue(resourceName(prefix, 'rdsEngine'));
 
     // Import values from parameter store
-    const vpcID = ssm.StringParameter.valueFromLookup(this, "/ssotordssync/rdsVpcId");
-    const rdsDBPort = ssm.StringParameter.valueFromLookup(this, "/ssotordssync/rdsDBPort");
-    const rdsLambdaDBUser = ssm.StringParameter.valueFromLookup(this, "/ssotordssync/rdsLambdaDBUser");
+    const vpcID = ssm.StringParameter.valueFromLookup(this, ssmPath(prefix, "rdsVpcId"));
+    const rdsDBPort = ssm.StringParameter.valueFromLookup(this, ssmPath(prefix, "rdsDBPort"));
+    const rdsLambdaDBUser = ssm.StringParameter.valueFromLookup(this, ssmPath(prefix, "rdsLambdaDBUser"));
 
     // Existing RDS Security Group (first available is selected)
     const dbSG = SecurityGroup.fromSecurityGroupId(this, 'dbSG', dbSgID, {
@@ -52,7 +54,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
 
     // Custom bus for cross-account event routing
     const ssoBus = new EventBus(this, "ssoBus", {
-      eventBusName: "SSO-RDS-Sync-Target",
+      eventBusName: resourceName(prefix, "SSO-RDS-Sync-Target"),
     });
 
     // IAM policy for the target bus
@@ -107,11 +109,11 @@ export class NewSSOUserToRDS extends cdk.Stack {
        cannot deliver to the functions land in the delivery DLQ. Both can
        be redriven manually after the cause is fixed. */
     const failedEventsQueue = new Queue(this, 'failedEventsQueue', {
-      queueName: 'SSO-RDS-Sync-Failed-Events',
+      queueName: resourceName(prefix, 'SSO-RDS-Sync-Failed-Events'),
       retentionPeriod: Duration.days(14),
     });
     const deliveryDLQ = new Queue(this, 'deliveryDLQ', {
-      queueName: 'SSO-RDS-Sync-Delivery-DLQ',
+      queueName: resourceName(prefix, 'SSO-RDS-Sync-Delivery-DLQ'),
       retentionPeriod: Duration.days(14),
     });
     const onFailureDest = props?.onFailureDest ?? new SqsDestination(failedEventsQueue);
@@ -277,7 +279,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
         RDS_DB_ENGINE: rdsEngine,
         DDB_TABLE: rdsUserTable.tableName,
         IDENTITYSTORE_ID: identityStoreID,
-        IAM_IDC_GROUP_NAMES: context.IAM_IDC_GROUP_NAMES,
+        IAM_IDC_GROUP_NAMES: props.groupNames,
       },
       code: lambda.Code.fromAsset(path.join(__dirname, '../functions/reconcile-function'))
     });
