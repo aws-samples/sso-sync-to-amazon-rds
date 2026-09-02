@@ -19,6 +19,7 @@ interface FailureNotificationProps extends cdk.StackProps {
 
 export class LambdaSNSFailureNotification extends cdk.Stack {
     public readonly notifyFailureDest: LambdaDestination;
+    public readonly topicArn: string;
 
     constructor(scope: Construct, id: string, props: FailureNotificationProps) {
       super(scope, id, props);
@@ -65,6 +66,7 @@ export class LambdaSNSFailureNotification extends cdk.Stack {
       );
 
       this.notifyFailureDest = new LambdaDestination(notifyFailure);
+      this.topicArn = topic.topicArn;
 
     }
 }

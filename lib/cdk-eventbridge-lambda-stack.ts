@@ -26,6 +26,8 @@ interface NewSSOUserProps extends cdk.StackProps {
   // Comma-separated IdC group names this deployment reconciles
   groupNames: string;
   onFailureDest: lambda.IDestination | undefined;
+  // SNS topic for operational alerts (undefined when notifications are off)
+  notificationTopicArn?: string;
 }
 
 export class NewSSOUserToRDS extends cdk.Stack {
@@ -207,6 +209,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
           RDS_DB_PORT: rdsDBPort,
           RDS_DB_ENGINE: rdsEngine,
           DDB_TABLE: rdsUserTable.tableName,
+          NOTIFICATION_TOPIC_ARN: props.notificationTopicArn ?? '',
         },
         logGroup: centralLogGroup,
         code: lambda.Code.fromAsset(path.join(__dirname, '../functions/update-user-function'))
@@ -341,6 +344,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
         DDB_TABLE: rdsUserTable.tableName,
         IDENTITYSTORE_ID: identityStoreID,
         IAM_IDC_GROUP_NAMES: props.groupNames,
+        NOTIFICATION_TOPIC_ARN: props.notificationTopicArn ?? '',
       },
       logGroup: centralLogGroup,
       code: lambda.Code.fromAsset(path.join(__dirname, '../functions/reconcile-function'))
@@ -401,6 +405,31 @@ export class NewSSOUserToRDS extends cdk.Stack {
 
     // Allow VPC Endpoint from Lambda function
     vpeIDC.connections.allowDefaultPortFrom(lambdaSG, 'Allow from Lambda');
+
+    /* Operational alerts: the update and reconcile functions publish an SNS
+       alert when a username change deletes a pre-existing legacy database
+       user. They run inside the VPC, so reaching SNS needs both publish
+       rights and an interface endpoint (there is no NAT). Only wired when a
+       notification topic is configured. */
+    if (props.notificationTopicArn) {
+      const snsPublish = new iam.PolicyStatement({
+        actions: ['sns:Publish'],
+        resources: [props.notificationTopicArn],
+      });
+      updateRDSUserFunction.addToRolePolicy(snsPublish);
+      reconcileFunction.addToRolePolicy(snsPublish);
+
+      const vpeSNS = new InterfaceVpcEndpoint(this, 'VpcEpSNS', {
+        vpc: lambdaVPC,
+        service: new InterfaceVpcEndpointService(`com.amazonaws.${region}.sns`),
+        privateDnsEnabled: true,
+        open: false,
+        subnets: {
+          availabilityZones: lambdaVPC.availabilityZones.slice(0, 2),
+        }
+      });
+      vpeSNS.connections.allowDefaultPortFrom(lambdaSG, 'Allow from Lambda');
+    }
 
     // Output Lambda SG and RDS SG changed by CDK
     new CfnOutput(this, 'lambdaSGOut', { value: lambdaSG.securityGroupId });

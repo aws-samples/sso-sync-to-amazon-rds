@@ -26,6 +26,7 @@ import datetime
 
 import boto3
 import connection_manager
+import notifier
 from sql_executor import SQLExecutor as SE
 
 logger = logging.getLogger()
@@ -76,6 +77,7 @@ def handler(event, context):
                 logger.info("User %s already exists; dropping legacy user %s",
                             user_name, recorded_name)
                 executor.drop(recorded_name, friendly_name="reconcile drop legacy user")
+                notifier.send_legacy_user_deleted_alert(recorded_name, user_name, user_id)
             elif executor.count_rows(recorded_name, "check old user exists") >= 1:
                 logger.info("Renaming user %s to %s (Identity Center rename)",
                             recorded_name, user_name)

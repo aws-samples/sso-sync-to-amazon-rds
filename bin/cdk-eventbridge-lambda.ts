@@ -78,6 +78,7 @@ for (const cluster of clusters) {
         idcAccountId: idcAccountID,
         groupNames: cluster.IAM_IDC_GROUP_NAMES,
         onFailureDest: notificationDestination?.notifyFailureDest,
+        notificationTopicArn: notificationDestination?.topicArn,
     });
 
     rdsStack.addDependency(outputsStack);

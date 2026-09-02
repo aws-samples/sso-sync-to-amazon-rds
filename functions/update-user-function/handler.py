@@ -1,5 +1,6 @@
 import logging
 import connection_manager
+import notifier
 from sql_executor import SQLExecutor as SE
 
 logger = logging.getLogger()
@@ -68,14 +69,20 @@ def handler(event, context):
         DB_CONN, DB_ENGINE = connection_manager.get_db_connection()
     executor = SE(DB_CONN, DB_ENGINE)
 
-    rename_db_user(old_name, new_name, executor)
+    outcome = rename_db_user(old_name, new_name, executor)
 
     # Record the new username, preserving the roles map
     user_item['username'] = new_name
     if event_time:
         user_item['lastSyncTime'] = event_time
     DDB_TABLE.put_item(Item=user_item)
-    logger.info("Renamed user id %s from %s to %s", user_id, old_name, new_name)
+    logger.info("Updated user id %s from %s to %s (%s)",
+                user_id, old_name, new_name, outcome)
+
+    # A pre-existing user under the new name meant the old user was deleted
+    # rather than renamed - alert operators with the deleted username
+    if outcome == "dropped_legacy":
+        notifier.send_legacy_user_deleted_alert(old_name, new_name, user_id)
 
     return {"status": "Success"}
 
@@ -84,20 +91,23 @@ def rename_db_user(old_name, new_name, executor):
     Renames the database user in place. If a user under the new name already
     exists (e.g. a race with a group-add or reconcile already created it),
     the legacy old-named user is dropped instead so it is not left behind.
+
+    Returns the outcome: "dropped_legacy", "renamed", or "noop".
     """
 
     if executor.count_rows(new_name, friendly_name="check new user exists") >= 1:
         logger.info("User %s already exists; dropping legacy user %s", new_name, old_name)
         executor.drop(old_name, friendly_name="drop legacy user")
-        return
+        return "dropped_legacy"
 
     if executor.count_rows(old_name, friendly_name="check old user exists") == 0:
         logger.info("Neither %s nor %s exists in the DB; nothing to rename",
                     old_name, new_name)
-        return
+        return "noop"
 
     logger.info("Renaming DB user %s to %s", old_name, new_name)
     executor.rename(old_name, new_name, friendly_name="rename user")
+    return "renamed"
 
 def get_item(key, ddb_table):
     """Returns an item from DynamoDB if it exists, else None; raises on errors"""
