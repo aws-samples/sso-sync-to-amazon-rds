@@ -48,7 +48,8 @@ events:
    Center (`UpdateUser`, via console/SCIM or the identitystore API) renames
    the database user in place instead of leaving the renamed identity without
    access and the old user orphaned. Reconciliation renames rather than
-   orphaning too.
+   orphaning too. If a user already exists under the new name, the old user is
+   deleted (not renamed) and an email alert names the deleted user.
 10. **Centralized, retained logging.** Every component — the Identity
     Center-side forwarders, the create/delete/update and reconcile functions,
     and the SNS notifier — logs to a single CloudWatch log group with an
@@ -334,6 +335,30 @@ RENAME USER 'jane.doe'@'%' TO 'jane.smith'@'%';
 The DynamoDB mapping keeps the stable user ID and is updated to the new
 username; stale update events (older than the recorded `lastSyncTime`) are
 fenced out as in change 5.
+
+**When the new name already exists** (e.g. a group-add or reconcile
+provisioned a user under the new name first), the old user is *deleted*
+instead of renamed. That deletion is not silent — an SNS email alert names
+the deleted user:
+
+```
+Subject: SSO to RDS: old database user deleted after username change
+
+An Identity Center username change was processed. A database user already
+existed under the NEW name, so the OLD database user was DELETED (not renamed).
+
+Deleted OLD database user:  jane.doe
+Retained NEW database user: jane.smith
+Identity Center user ID:    44c84468-...
+
+The deleted user's owned objects were reassigned to the provisioning role
+during the drop. Review whether the old user owned any database objects that
+need reattributing.
+```
+
+The alert requires `NOTIFICATION_EMAIL` to be configured (and its SNS
+subscription confirmed); it is skipped when notifications are disabled. The
+in-VPC functions reach SNS through a dedicated interface VPC endpoint.
 
 ### 10. Centralized logging for audit
 
