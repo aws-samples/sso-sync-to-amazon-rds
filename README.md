@@ -44,6 +44,21 @@ events:
    active sessions first. Verified end-to-end against Aurora MySQL 3
    (IAM-auth login with roles active at connect, selective revocation,
    session-killing drops, and reconciliation).
+9. **Username changes sync to the database.** A username change in Identity
+   Center (`UpdateUser`, via console/SCIM or the identitystore API) renames
+   the database user in place instead of leaving the renamed identity without
+   access and the old user orphaned. Reconciliation renames rather than
+   orphaning too.
+10. **Centralized, retained logging.** Every component — the Identity
+    Center-side forwarders, the create/delete/update and reconcile functions,
+    and the SNS notifier — logs to a single CloudWatch log group with an
+    explicit retention, instead of scattered per-function groups that never
+    expired.
+11. **Enforced TLS with certificate validation.** Lambda-to-database
+    connections require TLS and validate the server certificate and hostname
+    against the bundled RDS CA (`global-bundle.pem`) — PostgreSQL
+    `sslmode=verify-full`, MySQL `ssl_verify_identity` — closing a gap where
+    the connection set no SSL mode at all.
 
 ## Fork changes in detail, with examples
 
@@ -280,6 +295,90 @@ The PostgreSQL-specific `REASSIGN OWNED` step has no MySQL equivalent
 because MySQL drops don't fail on owned objects. Note that MySQL leaves
 objects with a dropped `DEFINER` in place (pre-existing MySQL behavior) —
 review views/procedures defined by de-provisioned users.
+
+### 9. Identity Center username changes sync to the database
+
+**Upstream behavior:** there was no rule for `UpdateUser`, so renaming a user
+in Identity Center changed nothing in the database. Because the database
+user's name mirrors the Identity Center username, the renamed identity could
+no longer authenticate (no matching database user), while the *old* database
+user was left behind — still holding `rds_iam` and its roles, still a valid
+login target, and no longer tracked. The hourly reconciler made it worse,
+creating a fresh user under the new name and orphaning the old one.
+
+**Now:** `UpdateUser` rules (both `sso-directory` and the identitystore API)
+forward the change; the update path renames the database user in place,
+preserving its grants and owned objects. If a user under the new name already
+exists (e.g. a race with a group add), the legacy old-named user is dropped
+instead. Reconciliation renames in place too.
+
+```
+# Rename jane.doe -> jane.smith in Identity Center:
+aws identitystore update-user \
+  --identity-store-id d-9067eff6d4 --user-id 44c84468-... \
+  --operations '[{"AttributePath":"userName","AttributeValue":"jane.smith"}]'
+
+# forward-update + update-user function log:
+#   Forwarded update event for user id 44c84468-... (name jane.smith)
+#   Renaming DB user jane.doe to jane.smith
+#   Renamed user id 44c84468-... from jane.doe to jane.smith
+```
+
+```sql
+-- PostgreSQL (rename in place, grants and owned objects preserved):
+ALTER USER "jane.doe" RENAME TO "jane.smith";
+-- MySQL:
+RENAME USER 'jane.doe'@'%' TO 'jane.smith'@'%';
+```
+
+The DynamoDB mapping keeps the stable user ID and is updated to the new
+username; stale update events (older than the recorded `lastSyncTime`) are
+fenced out as in change 5.
+
+### 10. Centralized logging for audit
+
+**Upstream behavior:** each Lambda wrote to its own auto-created
+`/aws/lambda/<function>` log group with no retention (logs never expired),
+and in the intended multi-account layout the Identity Center-side and
+RDS-side logs lived in different accounts — there was no single place to
+audit a sync end-to-end.
+
+**Now:** every component writes to one central CloudWatch log group with an
+explicit retention, so a single sync is visible in one place — the
+Identity Center-side forwarder and the RDS-side function together:
+
+```
+aws logs tail /sso-rds-sync/central --since 5m
+#  ...forward-create-event...  Forwarded create event for user jane.doe
+#  ...createRDSUserFunction...  Created RDS user jane.doe
+#  ...createRDSUserFunction...  Granting role Analytics to user jane.doe
+```
+
+The group name is `/sso-rds-sync/<prefix>/central` (the prefix namespaces
+multiple deployments in one account); retention defaults to 90 days.
+
+### 11. Enforced TLS with certificate validation
+
+**Upstream behavior:** the PostgreSQL connection set no `sslmode`, so the
+Lambda-to-database connection was not required to be encrypted and the
+server certificate was never validated — leaving the IAM-auth session open
+to interception.
+
+**Now:** the RDS global CA bundle (`global-bundle.pem`) ships in the shared
+Lambda layer, and connections require TLS with full certificate and hostname
+validation:
+
+```python
+# PostgreSQL (psycopg2):
+psycopg2.connect(..., sslmode='verify-full', sslrootcert=CERT_PATH)
+# MySQL (mysql-connector-python):
+connector.connect(..., ssl_ca=CERT_PATH,
+                  ssl_verify_cert=True, ssl_verify_identity=True)
+```
+
+`verify-full` / `ssl_verify_identity` validate both the certificate chain
+against the bundled CA and that the hostname matches, so a connection to an
+impostor endpoint fails instead of leaking IAM-auth tokens.
 
 Supported database engines:
 * PostgreSQL
