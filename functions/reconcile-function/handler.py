@@ -51,7 +51,7 @@ def handler(event, context):
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     summary = {"ensured": 0, "granted": 0, "revoked": 0,
-               "dropped": 0, "collisions": 0}
+               "dropped": 0, "renamed": 0, "collisions": 0}
 
     # Converge every user that should exist according to Identity Center
     for user_id, want in desired.items():
@@ -66,6 +66,21 @@ def handler(event, context):
                          user_name, user_id)
             summary["collisions"] += 1
             continue
+
+        # A managed user whose recorded name differs from the current Identity
+        # Center username was renamed while events were missed. Rename in place
+        # so access is preserved and no old-named user is left behind.
+        recorded_name = (have_item or {}).get('username')
+        if have_item is not None and recorded_name and recorded_name != user_name:
+            if executor.count_rows(user_name, "check new user exists") >= 1:
+                logger.info("User %s already exists; dropping legacy user %s",
+                            user_name, recorded_name)
+                executor.drop(recorded_name, friendly_name="reconcile drop legacy user")
+            elif executor.count_rows(recorded_name, "check old user exists") >= 1:
+                logger.info("Renaming user %s to %s (Identity Center rename)",
+                            recorded_name, user_name)
+                executor.rename(recorded_name, user_name, friendly_name="reconcile rename user")
+            summary["renamed"] += 1
 
         # Idempotent: creates the user if missing and ensures rds_iam
         executor.create(user_name, friendly_name="reconcile create user")

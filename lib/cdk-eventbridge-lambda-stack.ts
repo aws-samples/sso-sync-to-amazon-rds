@@ -172,6 +172,32 @@ export class NewSSOUserToRDS extends cdk.Stack {
         code: lambda.Code.fromAsset(path.join(__dirname, '../functions/delete-user-function'))
       });
 
+    /* Lambda function triggered by an IAM IdC user update (rename)
+       Renames the RDS user in place to match the new Identity Center
+       username, keeping its grants and avoiding an orphaned old user
+    */
+    const updateRDSUserFunction: lambda.Function = new lambda.Function(this, 'updateRDSUserFunction', {
+        memorySize: 128,
+        timeout: Duration.seconds(10),
+        runtime: Runtime.PYTHON_3_12,
+        handler: 'handler.handler',
+        vpc: lambdaVPC,
+        allowPublicSubnet: true, // Not needed with private subnets
+        securityGroups: [lambdaSG],
+        layers: [coreLayer],
+        onFailure: onFailureDest,
+        maxEventAge: Duration.hours(1),
+        retryAttempts: 2,
+        environment: {
+          RDS_DB_USER: rdsLambdaDBUser,
+          RDS_DB_EP: rdsClusterEPAddr,
+          RDS_DB_PORT: rdsDBPort,
+          RDS_DB_ENGINE: rdsEngine,
+          DDB_TABLE: rdsUserTable.tableName,
+        },
+        code: lambda.Code.fromAsset(path.join(__dirname, '../functions/update-user-function'))
+      });
+
     // Grant Lambda functions RW access to DDB
     const actions = [
       'dynamodb:PutItem',
@@ -180,6 +206,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
     ];
     rdsUserTable.grant(createRDSUserFunction, ...actions);
     rdsUserTable.grant(deleteRDSUserFunction, ...actions);
+    rdsUserTable.grant(updateRDSUserFunction, ...actions);
 
     /* Policy for Lambda to connect to the DB
        RDS must have preconfigured IAM Authentication and user
@@ -199,9 +226,10 @@ export class NewSSOUserToRDS extends cdk.Stack {
       statements: [lambdaToRDSConnectPolicy]
     });
 
-    // Grant both Lambda functions access to RDS DB
+    // Grant the Lambda functions access to RDS DB
     createRDSUserFunction.role?.attachInlinePolicy(rdsConnectIamPolicy);
     deleteRDSUserFunction.role?.attachInlinePolicy(rdsConnectIamPolicy);
+    updateRDSUserFunction.role?.attachInlinePolicy(rdsConnectIamPolicy);
 
     // Default bus rule to match new IAM Identity Center users events
     const createSSOUserRule = new Rule(this, 'AddUserToGroupRule', {
@@ -221,6 +249,15 @@ export class NewSSOUserToRDS extends cdk.Stack {
       eventBus: ssoBus,
     });
 
+    // Rule to match IAM Identity Center username-change (rename) events
+    const updateSSOUserRule = new Rule(this, 'UpdateSSOUserRule', {
+      description: 'Renames RDS user when an IAM Identity Center username changes',
+      eventPattern: {
+        source: ["Lambda function: forward-update-event"],
+      },
+      eventBus: ssoBus,
+    });
+
     // Add Lambda Functions as targets to the respective EventBridge Rules
     const deleteFunctionTarget = new events_targets.LambdaFunction(deleteRDSUserFunction, {
       deadLetterQueue: deliveryDLQ,
@@ -229,6 +266,9 @@ export class NewSSOUserToRDS extends cdk.Stack {
       deadLetterQueue: deliveryDLQ,
     }));
     deleteSSOUserRule.addTarget(deleteFunctionTarget);
+    updateSSOUserRule.addTarget(new events_targets.LambdaFunction(updateRDSUserFunction, {
+      deadLetterQueue: deliveryDLQ,
+    }));
 
     // Minimal operational alarms: sync execution failures and dead letters.
     // Wire alarm actions to your alerting SNS topic as needed.
@@ -242,6 +282,13 @@ export class NewSSOUserToRDS extends cdk.Stack {
     new cloudwatch.Alarm(this, 'deleteUserErrorsAlarm', {
       alarmDescription: 'SSO-to-RDS user de-provisioning Lambda is failing',
       metric: deleteRDSUserFunction.metricErrors({ period: Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'updateUserErrorsAlarm', {
+      alarmDescription: 'SSO-to-RDS username-change (rename) Lambda is failing',
+      metric: updateRDSUserFunction.metricErrors({ period: Duration.minutes(5) }),
       threshold: 1,
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,

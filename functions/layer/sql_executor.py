@@ -39,6 +39,9 @@ class SQLExecutor:
     def create(self, user_name, friendly_name):
         self.executor.create(user_name, friendly_name)
 
+    def rename(self, old_name, new_name, friendly_name):
+        self.executor.rename(old_name, new_name, friendly_name)
+
     def count_rows(self, user_name, friendly_name) -> int:
         return self.executor.count_rows(user_name, friendly_name)
 
@@ -72,6 +75,16 @@ class MySQLExecutor:
         # IF EXISTS (MySQL 8.0.16+) keeps revocation idempotent, matching
         # the PostgreSQL path where revoking a non-held role is a no-op
         query = f"REVOKE IF EXISTS '{role}' FROM '{user_name}'@'%';"
+        self.write(query, friendly_name)
+
+    def rename(self, old_name: str, new_name: str, friendly_name="") -> None:
+        """
+        Renames a user in place, preserving its grants and identity. Used when
+        the Identity Center username changes, so no legacy user is orphaned.
+        """
+        validate_identifier(old_name)
+        validate_identifier(new_name)
+        query = f"RENAME USER '{old_name}'@'%' TO '{new_name}'@'%';"
         self.write(query, friendly_name)
 
     def drop(self, user_name: str, friendly_name=""):
@@ -177,6 +190,18 @@ class PGExecutor:
         validate_identifier(role)
         query = pgsql.SQL('REVOKE {} FROM {};').format(
             pgsql.Identifier(role), pgsql.Identifier(user_name))
+        self.write(query, friendly_name)
+
+    def rename(self, old_name: str, new_name: str, friendly_name="") -> None:
+        """
+        Renames a user in place, preserving its grants and owned objects. Used
+        when the Identity Center username changes, so no legacy user is
+        orphaned.
+        """
+        validate_identifier(old_name)
+        validate_identifier(new_name)
+        query = pgsql.SQL('ALTER USER {} RENAME TO {};').format(
+            pgsql.Identifier(old_name), pgsql.Identifier(new_name))
         self.write(query, friendly_name)
 
     def drop(self, user_name: str, friendly_name=""):

@@ -163,6 +163,24 @@ export class EventBridgeSSOLambda extends cdk.Stack {
       },
     );
 
+    // Lambda function triggered by a IAM IdC user attribute update (rename)
+    const forwardUpdateFunction: lambda.Function = new lambda.Function(
+      this,
+      "forwardUpdateEvent",
+      {
+        memorySize: 128,
+        timeout: Duration.seconds(10),
+        runtime: Runtime.PYTHON_3_12,
+        handler: "handler.handler",
+        code: lambda.Code.fromAsset(
+          path.join(__dirname, "../functions/forward-update-event"),
+        ),
+        environment: {
+          DEST_BUS_NAME: ssoBus.eventBusName,
+        },
+      },
+    );
+
     // Policy that allows read access to IAM Identity Center Store
     const lambdaToIAMIdCAccessPolicy = new iam.PolicyStatement({
       actions: [
@@ -181,6 +199,13 @@ export class EventBridgeSSOLambda extends cdk.Stack {
     // Grant Lambda function read access to IAM Identity Center Store
     forwardCreateFunction.role?.attachInlinePolicy(
       new iam.Policy(this, "lambda-to-iam-identitycenter-policy", {
+        statements: [lambdaToIAMIdCAccessPolicy],
+      }),
+    );
+
+    // The update forwarder also needs to resolve the current username
+    forwardUpdateFunction.role?.attachInlinePolicy(
+      new iam.Policy(this, "lambda-update-to-iam-identitycenter-policy", {
         statements: [lambdaToIAMIdCAccessPolicy],
       }),
     );
@@ -236,9 +261,48 @@ export class EventBridgeSSOLambda extends cdk.Stack {
     });
     deleteIdsApiRule.addTarget(forwardDeleteFuncTarget);
 
+    /* Username changes: a rename in Identity Center must be mirrored to the
+       database user, otherwise the renamed identity loses access and the old
+       database user is orphaned. UpdateUser is emitted by both the
+       sso-directory (console/SCIM) and identitystore API sources. It is not
+       group-scoped, so it cannot be filtered by group id here; the target
+       function ignores users it does not manage. */
+    const forwardUpdateFuncTarget = new events_targets.LambdaFunction(
+      forwardUpdateFunction,
+    );
+
+    const updateSSOUserRule = new Rule(this, "UpdateSSOUserRule", {
+      description:
+        "Rename RDS user when an IAM Identity Center user is updated (console/SCIM)",
+      eventPattern: {
+        source: ["aws.sso-directory"],
+        detail: {
+          eventSource: ["sso-directory.amazonaws.com"],
+          eventName: ["UpdateUser"],
+        },
+      },
+      eventBus: defaultBus,
+    });
+    updateSSOUserRule.addTarget(forwardUpdateFuncTarget);
+
+    const updateIdsApiRule = new Rule(this, "UpdateUserApiRule", {
+      description:
+        "Rename RDS user when a user is updated via the identitystore API",
+      eventPattern: {
+        source: ["aws.identitystore"],
+        detail: {
+          eventSource: ["identitystore.amazonaws.com"],
+          eventName: ["UpdateUser"],
+        },
+      },
+      eventBus: defaultBus,
+    });
+    updateIdsApiRule.addTarget(forwardUpdateFuncTarget);
+
     // Allow Lambda to put events
     ssoBus.grantPutEventsTo(forwardCreateFunction);
     ssoBus.grantPutEventsTo(forwardDeleteFunction);
+    ssoBus.grantPutEventsTo(forwardUpdateFunction);
 
     // DLQ for forward all rule
     const forwardAllDLQ = new Queue(this, 'forwardAllDLQ', {
