@@ -60,6 +60,13 @@ events:
     against the bundled RDS CA (`global-bundle.pem`) — PostgreSQL
     `sslmode=verify-full`, MySQL `ssl_verify_identity` — closing a gap where
     the connection set no SSL mode at all.
+12. **Multiple deployments in one account/region.** The stacks can be deployed
+    once per target RDS cluster/instance in the same account and region. Each
+    deployment is namespaced by a short key (prefix) applied to every shared
+    physical name — event buses, queues, SSM parameters, exports, the central
+    log group — and to the stack IDs, so deployments never collide. An empty
+    key reproduces the original un-prefixed names for a single-cluster
+    deployment.
 
 ## Fork changes in detail, with examples
 
@@ -405,6 +412,60 @@ connector.connect(..., ssl_ca=CERT_PATH,
 against the bundled CA and that the hostname matches, so a connection to an
 impostor endpoint fails instead of leaking IAM-auth tokens.
 
+### 12. Multiple deployments (one per cluster) in the same account/region
+
+**Upstream behavior:** every shared resource had a hardcoded physical name —
+the `SSO-RDS-Sync-Target` / `SSO-RDS-Sync-Source` event buses, the SQS queues,
+the SSM parameters, the CloudFormation exports — and the app created exactly
+one set of stacks for a single `RDS_CLUSTER_ID`. Deploying a second time in the
+same account and region collided on all of those names, so one Identity Center
+could not sync to more than one cluster in the same account/region.
+
+**Now** `cdk.json` takes a list of clusters, each with a `key` that prefixes
+every account/region-global name and the stack IDs. Identity Center account
+details are shared; everything else is per cluster:
+
+```json
+"dev": {
+  "IDC_ACCOUNT_ID": "012123456789",
+  "IDC_REGION": "us-east-1",
+  "clusters": [
+    {
+      "key": "",
+      "RDS_ACCOUNT_ID": "123456789012", "RDS_REGION": "us-east-1",
+      "RDS_CLUSTER_ID": "database-1", "RDS_DB_USER": "sso_provisioner",
+      "IAM_IDC_GROUP_NAMES": "DBA,Analytics", "NOTIFICATION_EMAIL": null
+    },
+    {
+      "key": "sales",
+      "RDS_ACCOUNT_ID": "123456789012", "RDS_REGION": "us-east-1",
+      "RDS_CLUSTER_ID": "sales-aurora", "RDS_DB_USER": "sso_provisioner",
+      "IAM_IDC_GROUP_NAMES": "SalesRW,SalesRO", "NOTIFICATION_EMAIL": null
+    }
+  ]
+}
+```
+
+Each cluster gets its own stacks and its own physical resources:
+
+```
+# key ""      -> stacks Outputs, EventBridgeLambdaRDS, EventBridgeSSOLambda, ...
+#               bus SSO-RDS-Sync-Target, log group /sso-rds-sync/central
+# key "sales" -> stacks sales-Outputs, sales-EventBridgeLambdaRDS, ...
+#               bus sales-SSO-RDS-Sync-Target, log group /sso-rds-sync/sales/central
+
+# Deploy the "sales" cluster's set (Outputs first):
+cdk deploy sales-Outputs
+cdk deploy sales-EventBridgeLambdaRDS sales-EventBridgeSSOLambda \
+           sales-LambdaSNSFailureNotificationStack
+```
+
+`key` must be letters/digits and unique across the list. An **empty** key
+(`""`) reproduces the original un-prefixed names, so an existing single-cluster
+deployment is left unchanged (a `cdk diff` shows no differences). Clusters with
+distinct `IAM_IDC_GROUP_NAMES` keep per-cluster access isolation; a group name
+shared across clusters provisions a user to every cluster that maps it.
+
 Supported database engines:
 * PostgreSQL
 * MySQL
@@ -483,21 +544,31 @@ The `cdk.json` file tells the CDK Toolkit how to execute your app. It is preconf
 
 ```
     "dev": {
-      "RDS_ACCOUNT_ID": "123456789012",
-      "RDS_REGION": "us-west-1",
       "IDC_ACCOUNT_ID": "012123456789",
       "IDC_REGION": "us-east-1",
-      "RDS_CLUSTER_ID": "database-1",
-      "RDS_DB_USER": "sso_provisioner",
-      "IAM_IDC_GROUP_NAMES": "DBA",
-      "NOTIFICATION_EMAIL": null
+      "clusters": [
+        {
+          "key": "",
+          "RDS_ACCOUNT_ID": "123456789012",
+          "RDS_REGION": "us-west-1",
+          "RDS_CLUSTER_ID": "database-1",
+          "RDS_DB_USER": "sso_provisioner",
+          "IAM_IDC_GROUP_NAMES": "DBA",
+          "NOTIFICATION_EMAIL": null
+        }
+      ]
     }
 ```
 
-* `RDS_ACCOUNT_ID` and `RDS_REGION_ID` configure the environment and permissions needed to deploy resources in the RDS account. 
-* `RDS_CLUSTER_ID` is used to identify the database and retrieve necessary details about it, and `RDS_DB_USER` is the user for Lambda function to connect to the database and run create/drop user queries. 
-* `IAM_IDC_GROUP_NAMES` is as comma-separated list of group names. It is used to filter out user groups that need access to the database.
+Identity Center account details are shared across all target clusters; the
+per-cluster settings live in the `clusters` list (add another entry to deploy
+to a second cluster — see change 12):
+
 * `IDC_ACCOUNT_ID` and `IDC_REGION` configure the environment and permissions needed to deploy resources in the IAM Identity Center account.
+* `clusters` is a list with one entry per target RDS cluster/instance. Each entry's `key` is the name prefix for that deployment's stacks and resources (empty string = the original un-prefixed names); keys must be letters/digits and unique.
+* `RDS_ACCOUNT_ID` and `RDS_REGION` configure the environment and permissions needed to deploy resources in the RDS account.
+* `RDS_CLUSTER_ID` is used to identify the database and retrieve necessary details about it, and `RDS_DB_USER` is the user for Lambda function to connect to the database and run create/drop user queries.
+* `IAM_IDC_GROUP_NAMES` is a comma-separated list of group names. It is used to filter out user groups that need access to the database.
 
 You can configure notifications using `NOTIFICATION_EMAIL` variable (`null` means notifications are disabled). When specified, AWS CDK provisions an additional Lambda function and an Amazon SNS topic with the subscription to a specified e-mail address in a separate AWS CDK stack. If the user provisioning fails, Lambda sends the failure details using Lambda destinations. For the e-mail notifications to work, you have to confirm subscription to the Amazon SNS topic.
 
