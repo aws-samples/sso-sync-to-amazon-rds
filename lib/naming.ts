@@ -25,3 +25,13 @@ export function ssmPath(prefix: string, base: string): string {
 export function stackId(prefix: string, base: string): string {
   return prefix ? `${prefix}-${base}` : base;
 }
+
+/**
+ * Name of the single central CloudWatch log group all components of a
+ * deployment write to, e.g. `/sso-rds-sync/sales/central` (or
+ * `/sso-rds-sync/central` for the default deployment). Computed identically
+ * in every stack so they share one group.
+ */
+export function centralLogGroupName(prefix: string): string {
+  return prefix ? `/sso-rds-sync/${prefix}/central` : `/sso-rds-sync/central`;
+}

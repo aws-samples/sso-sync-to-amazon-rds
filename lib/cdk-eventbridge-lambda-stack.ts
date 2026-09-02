@@ -7,6 +7,7 @@ import * as events_targets from 'aws-cdk-lib/aws-events-targets';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import { Queue } from 'aws-cdk-lib/aws-sqs';
 import { SqsDestination } from 'aws-cdk-lib/aws-lambda-destinations';
 import { Vpc, SecurityGroup, InterfaceVpcEndpoint, InterfaceVpcEndpointService, Port, GatewayVpcEndpoint, GatewayVpcEndpointAwsService } from 'aws-cdk-lib/aws-ec2';
@@ -15,7 +16,7 @@ import { CfnOutput, Duration } from 'aws-cdk-lib';
 import { EventBus, Rule, Schedule } from 'aws-cdk-lib/aws-events';
 import { Runtime } from 'aws-cdk-lib/aws-lambda';
 import { ImportedIamIdc } from './imported-iam-idc';
-import { resourceName, ssmPath } from './naming';
+import { resourceName, ssmPath, centralLogGroupName } from './naming';
 
 interface NewSSOUserProps extends cdk.StackProps {
   // Name prefix for this deployment (empty for the default un-prefixed one)
@@ -103,6 +104,16 @@ export class NewSSOUserToRDS extends cdk.Stack {
       compatibleRuntimes: [Runtime.PYTHON_3_12]
     });
 
+    /* Single central CloudWatch log group. Every component of this
+       deployment (the sync Lambdas here, plus the Identity Center-side
+       forwarders and the SNS notifier in their stacks) writes to this one
+       group for a consolidated audit trail, with an explicit retention. */
+    const centralLogGroup = new logs.LogGroup(this, 'centralLogGroup', {
+      logGroupName: centralLogGroupName(prefix),
+      retention: logs.RetentionDays.THREE_MONTHS,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
     /* Failed sync events must never disappear silently. Executions that
        still fail after retries land in this queue (unless an SNS
        notification destination is configured), and events EventBridge
@@ -142,6 +153,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
         RDS_DB_ENGINE: rdsEngine,
         DDB_TABLE: rdsUserTable.tableName,
       },
+      logGroup: centralLogGroup,
       code: lambda.Code.fromAsset(path.join(__dirname, '../functions/create-user-function'))
     });
 
@@ -169,6 +181,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
           RDS_DB_ENGINE: rdsEngine,
           DDB_TABLE: rdsUserTable.tableName,
         },
+        logGroup: centralLogGroup,
         code: lambda.Code.fromAsset(path.join(__dirname, '../functions/delete-user-function'))
       });
 
@@ -195,6 +208,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
           RDS_DB_ENGINE: rdsEngine,
           DDB_TABLE: rdsUserTable.tableName,
         },
+        logGroup: centralLogGroup,
         code: lambda.Code.fromAsset(path.join(__dirname, '../functions/update-user-function'))
       });
 
@@ -328,6 +342,7 @@ export class NewSSOUserToRDS extends cdk.Stack {
         IDENTITYSTORE_ID: identityStoreID,
         IAM_IDC_GROUP_NAMES: props.groupNames,
       },
+      logGroup: centralLogGroup,
       code: lambda.Code.fromAsset(path.join(__dirname, '../functions/reconcile-function'))
     });
 

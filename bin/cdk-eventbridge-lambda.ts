@@ -50,6 +50,7 @@ for (const cluster of clusters) {
     if (cluster.NOTIFICATION_EMAIL != null) {
         notificationDestination = new LambdaSNSFailureNotification(app, stackId(prefix, 'LambdaSNSFailureNotificationStack'), {
             env: envRDS,
+            prefix,
             email: cluster.NOTIFICATION_EMAIL,
         });
     }

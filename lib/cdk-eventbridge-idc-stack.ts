@@ -9,7 +9,8 @@ import { Duration } from "aws-cdk-lib";
 import { EventBus, Rule } from "aws-cdk-lib/aws-events";
 import { Runtime } from "aws-cdk-lib/aws-lambda";
 import { ImportedIamIdc, ImportedIamIdcGroup } from "./imported-iam-idc";
-import { resourceName } from "./naming";
+import * as logs from "aws-cdk-lib/aws-logs";
+import { resourceName, centralLogGroupName } from "./naming";
 
 interface EventBridgeSSOLambdaProps extends cdk.StackProps {
   // Name prefix for this deployment (empty for the default un-prefixed one)
@@ -37,6 +38,11 @@ export class EventBridgeSSOLambda extends cdk.Stack {
 
     // Specify comma separated list of groups or just a single group
     const groupNames = props.groupNames.split(",");
+
+    // Shared central log group (owned by the RDS stack) - all forwarders
+    // write here so every component logs to one place for audit
+    const centralLogGroup = logs.LogGroup.fromLogGroupName(
+      this, "centralLogGroup", centralLogGroupName(prefix));
 
     // Get IAM IdC Store ID
     const identityStoreID = new ImportedIamIdc(this, "importedIdc", {
@@ -137,6 +143,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
         code: lambda.Code.fromAsset(
           path.join(__dirname, "../functions/forward-create-event"),
         ),
+        logGroup: centralLogGroup,
         environment: {
           DEST_BUS_NAME: ssoBus.eventBusName,
           IDENTITYSTORE_GROUP_IDS: JSON.stringify(groups)
@@ -156,6 +163,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
         code: lambda.Code.fromAsset(
           path.join(__dirname, "../functions/forward-delete-event"),
         ),
+        logGroup: centralLogGroup,
         environment: {
           DEST_BUS_NAME: ssoBus.eventBusName,
           IDENTITYSTORE_GROUP_IDS: JSON.stringify(groups)
@@ -175,6 +183,7 @@ export class EventBridgeSSOLambda extends cdk.Stack {
         code: lambda.Code.fromAsset(
           path.join(__dirname, "../functions/forward-update-event"),
         ),
+        logGroup: centralLogGroup,
         environment: {
           DEST_BUS_NAME: ssoBus.eventBusName,
         },
