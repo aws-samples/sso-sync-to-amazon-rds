@@ -466,6 +466,14 @@ deployment is left unchanged (a `cdk diff` shows no differences). Clusters with
 distinct `IAM_IDC_GROUP_NAMES` keep per-cluster access isolation; a group name
 shared across clusters provisions a user to every cluster that maps it.
 
+**Sharing a VPC:** a VPC can only have one gateway route / private-DNS
+interface endpoint per service, so only the first deployment in a given VPC
+should create the identitystore, DynamoDB, and SNS VPC endpoints. Additional
+deployments that share the same VPC must set `"CREATE_VPC_ENDPOINTS": false`
+in their cluster entry and reuse the shared endpoints (they still get their own
+prefixed buses, queues, table, and log group). Leave it unset (default `true`)
+for the first deployment, or when each deployment is in its own VPC/account.
+
 Supported database engines:
 * PostgreSQL
 * MySQL

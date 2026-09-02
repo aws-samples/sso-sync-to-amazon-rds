@@ -28,6 +28,12 @@ interface NewSSOUserProps extends cdk.StackProps {
   onFailureDest: lambda.IDestination | undefined;
   // SNS topic for operational alerts (undefined when notifications are off)
   notificationTopicArn?: string;
+  /* Whether this deployment creates the shared VPC endpoints (identitystore,
+     DynamoDB, SNS). A VPC can only have one gateway route / private-DNS
+     interface endpoint per service, so additional deployments sharing a VPC
+     must set this false and reuse the first deployment's endpoints.
+     Defaults to true. */
+  createVpcEndpoints?: boolean;
 }
 
 export class NewSSOUserToRDS extends cdk.Stack {
@@ -386,31 +392,9 @@ export class NewSSOUserToRDS extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
-    // New VPC interface endpoint for Lambda functions to reach IAM Identity Center Store
-    const vpeIDC = new InterfaceVpcEndpoint(this, 'VpcEpIDC', {
-      vpc: lambdaVPC,
-      service: new InterfaceVpcEndpointService(`com.amazonaws.${region}.identitystore`),
-      privateDnsEnabled: true,
-      open: false,
-      subnets: {
-        availabilityZones: lambdaVPC.availabilityZones.slice(0,2),
-      }
-    });
-
-    // New VPC gateway endpoint for Lambda functions to reach DynamoDB
-    new GatewayVpcEndpoint(this, 'VpcEpDDB', {
-      vpc: lambdaVPC,
-      service: GatewayVpcEndpointAwsService.DYNAMODB
-    });
-
-    // Allow VPC Endpoint from Lambda function
-    vpeIDC.connections.allowDefaultPortFrom(lambdaSG, 'Allow from Lambda');
-
     /* Operational alerts: the update and reconcile functions publish an SNS
        alert when a username change deletes a pre-existing legacy database
-       user. They run inside the VPC, so reaching SNS needs both publish
-       rights and an interface endpoint (there is no NAT). Only wired when a
-       notification topic is configured. */
+       user. Grant publish whenever a notification topic is configured. */
     if (props.notificationTopicArn) {
       const snsPublish = new iam.PolicyStatement({
         actions: ['sns:Publish'],
@@ -418,17 +402,46 @@ export class NewSSOUserToRDS extends cdk.Stack {
       });
       updateRDSUserFunction.addToRolePolicy(snsPublish);
       reconcileFunction.addToRolePolicy(snsPublish);
+    }
 
-      const vpeSNS = new InterfaceVpcEndpoint(this, 'VpcEpSNS', {
+    /* VPC endpoints let the in-VPC Lambdas reach AWS services without a NAT.
+       A VPC can only have one gateway route / private-DNS interface endpoint
+       per service, so only the first deployment in a VPC creates them;
+       additional same-VPC deployments set createVpcEndpoints: false and reuse
+       the shared endpoints. */
+    if (props.createVpcEndpoints !== false) {
+      // Interface endpoint for IAM Identity Center Store
+      const vpeIDC = new InterfaceVpcEndpoint(this, 'VpcEpIDC', {
         vpc: lambdaVPC,
-        service: new InterfaceVpcEndpointService(`com.amazonaws.${region}.sns`),
+        service: new InterfaceVpcEndpointService(`com.amazonaws.${region}.identitystore`),
         privateDnsEnabled: true,
         open: false,
         subnets: {
-          availabilityZones: lambdaVPC.availabilityZones.slice(0, 2),
+          availabilityZones: lambdaVPC.availabilityZones.slice(0,2),
         }
       });
-      vpeSNS.connections.allowDefaultPortFrom(lambdaSG, 'Allow from Lambda');
+
+      // Gateway endpoint for DynamoDB
+      new GatewayVpcEndpoint(this, 'VpcEpDDB', {
+        vpc: lambdaVPC,
+        service: GatewayVpcEndpointAwsService.DYNAMODB
+      });
+
+      vpeIDC.connections.allowDefaultPortFrom(lambdaSG, 'Allow from Lambda');
+
+      // Interface endpoint for SNS (alerts), only when notifications are on
+      if (props.notificationTopicArn) {
+        const vpeSNS = new InterfaceVpcEndpoint(this, 'VpcEpSNS', {
+          vpc: lambdaVPC,
+          service: new InterfaceVpcEndpointService(`com.amazonaws.${region}.sns`),
+          privateDnsEnabled: true,
+          open: false,
+          subnets: {
+            availabilityZones: lambdaVPC.availabilityZones.slice(0, 2),
+          }
+        });
+        vpeSNS.connections.allowDefaultPortFrom(lambdaSG, 'Allow from Lambda');
+      }
     }
 
     // Output Lambda SG and RDS SG changed by CDK

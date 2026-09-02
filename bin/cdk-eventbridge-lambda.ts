@@ -79,6 +79,7 @@ for (const cluster of clusters) {
         groupNames: cluster.IAM_IDC_GROUP_NAMES,
         onFailureDest: notificationDestination?.notifyFailureDest,
         notificationTopicArn: notificationDestination?.topicArn,
+        createVpcEndpoints: cluster.CREATE_VPC_ENDPOINTS,
     });
 
     rdsStack.addDependency(outputsStack);
