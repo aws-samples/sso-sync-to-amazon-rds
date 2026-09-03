@@ -6,6 +6,11 @@ from botocore.client import Config
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
+# RDS global CA bundle, shipped in this layer alongside this module (ends up
+# next to it under /opt/python). Used to verify the database server's
+# certificate so the IAM-auth connection cannot be intercepted.
+CERT_PATH = os.path.join(os.path.dirname(__file__), 'global-bundle.pem')
+
 def get_db_connection():
     """
     Creates DB connection using IAM credentials
@@ -47,7 +52,12 @@ def get_db_connection():
                 user=db_username,
                 password=db_pass,
                 port=db_port,
-                auth_plugin='mysql_clear_password'
+                auth_plugin='mysql_clear_password',
+                # Enforce TLS and validate the server certificate + hostname
+                # against the RDS CA bundle
+                ssl_ca=CERT_PATH,
+                ssl_verify_cert=True,
+                ssl_verify_identity=True
             )
         if db_engine == 'postgres':
             import psycopg2
@@ -56,7 +66,11 @@ def get_db_connection():
                 port=db_port,
                 user=db_username,
                 password=db_pass,
-                dbname='postgres' # Connecting to the default database
+                dbname='postgres', # Connecting to the default database
+                # Enforce TLS and full certificate + hostname validation
+                # against the RDS CA bundle
+                sslmode='verify-full',
+                sslrootcert=CERT_PATH
             )
 
     except Exception as err:

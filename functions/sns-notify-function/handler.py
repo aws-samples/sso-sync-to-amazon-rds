@@ -9,17 +9,28 @@ def handler(event, context):
     """Handler function, entry point for Lambda"""
 
     logger.info("Received new event")
-    event_name = function_status_code = function_error = ""
 
+    # Parse the Lambda asynchronous invocation failure destination envelope:
+    # requestContext/requestPayload/responseContext/responsePayload. The
+    # forwarded sync events carry event_type (not eventName) and identify
+    # the subject by user_name, user_id or membership_id.
     try:
-        event_name = event['requestPayload']['detail']['eventName']
-        function_error = event['responseContext']['functionError']
-        function_status_code = event['responseContext']['statusCode']
-        error_message = event['responsePayload']['errorMessage']
-    except KeyError:
-        logger.error("Failed to parse the message. Sending full event details")
-        logger.error(event)
-        error_message = f"Failed to parse event details. The full event is provided below:\n\n{event}"
+        detail = (event.get('requestPayload') or {}).get('detail') or {}
+        request_ctx = event.get('requestContext') or {}
+        response_ctx = event.get('responseContext') or {}
+        response = event.get('responsePayload') or {}
+
+        event_name = detail.get('event_type') or detail.get('eventName') or 'unknown'
+        subject = (detail.get('user_name') or detail.get('user_id')
+                   or detail.get('membership_id') or 'unknown')
+        condition = request_ctx.get('condition', 'unknown')
+        function_arn = request_ctx.get('functionArn', 'unknown')
+        function_error = response_ctx.get('functionError', '')
+        function_status_code = response_ctx.get('statusCode', '')
+        if isinstance(response, dict):
+            error_message = response.get('errorMessage', str(response))
+        else:
+            error_message = str(response)
     except Exception as err:
         logger.error("Unexpected error when parsing the event")
         logger.error(err)
@@ -27,13 +38,15 @@ def handler(event, context):
 
     subj_failure = "SSO to RDS user sync failed"
     msg = f"""\
-    Lamda function failed when synchronizing SSO users to RDS.
-    
-    Event name: {event_name}
-    Function error: {function_error}
-    Status code: {function_status_code}
+    Lambda function failed when synchronizing SSO users to RDS.
 
-    {error_message}
+    Event type: {event_name}
+    User/membership: {subject}
+    Failure condition: {condition}
+    Function: {function_arn}
+    Function error: {function_error} (status code {function_status_code})
+
+    Error message: {error_message}
 
     Check the Lambda function logs to find out more
     """

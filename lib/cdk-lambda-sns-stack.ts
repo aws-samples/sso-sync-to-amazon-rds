@@ -8,16 +8,26 @@ import { Construct } from 'constructs';
 import { Duration } from 'aws-cdk-lib';
 import { Runtime } from 'aws-cdk-lib/aws-lambda';
 import { LambdaDestination } from 'aws-cdk-lib/aws-lambda-destinations';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import { centralLogGroupName } from './naming';
 
 interface FailureNotificationProps extends cdk.StackProps {
+    // Name prefix for this deployment (empty for the default un-prefixed one)
+    prefix: string;
     email: string;
   }
 
 export class LambdaSNSFailureNotification extends cdk.Stack {
     public readonly notifyFailureDest: LambdaDestination;
+    public readonly topicArn: string;
 
     constructor(scope: Construct, id: string, props: FailureNotificationProps) {
       super(scope, id, props);
+
+      // Shared central log group (owned by the RDS stack) - the notifier
+      // writes here too so every component logs to one place for audit
+      const centralLogGroup = logs.LogGroup.fromLogGroupName(
+        this, "centralLogGroup", centralLogGroupName(props.prefix));
 
       // Create new SNS topic with e-mail subscription (requires confirmation via e-mail)
       const topic = new sns.Topic(this, "notifySSOToRDSFailure");
@@ -34,6 +44,7 @@ export class LambdaSNSFailureNotification extends cdk.Stack {
         environment: {
           SNS_ARN: topic.topicArn,
         },
+        logGroup: centralLogGroup,
         code: lambda.Code.fromAsset(path.join(__dirname, '../functions/sns-notify-function'))
       });
 
@@ -55,6 +66,7 @@ export class LambdaSNSFailureNotification extends cdk.Stack {
       );
 
       this.notifyFailureDest = new LambdaDestination(notifyFailure);
+      this.topicArn = topic.topicArn;
 
     }
 }

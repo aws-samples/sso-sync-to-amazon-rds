@@ -17,6 +17,20 @@ def handler(event, context):
         logger.info("Missing target event bus in ENV")
         raise ValueError("Target bus not specified")
 
+    # identitystore DeleteGroupMembership events identify the membership
+    # only by its ID - the target function resolves user and role from the
+    # membership records it stored at creation time
+    if event['detail']['eventName'] == 'DeleteGroupMembership':
+        modified_event = {
+            "membership_id": event['detail']['requestParameters']['membershipId'],
+            "event_type": 'DeleteGroupMembership',
+            "event_time": event['detail'].get('eventTime') or event.get('time')
+        }
+        publish_event(modified_event, target_bus)
+        logger.info("Forwarded delete event for membership id %s",
+                    modified_event["membership_id"])
+        return {"status": "Success"}
+
     # One specific group will trigger RDS user creation
     user_id = get_user_id(event['detail'])
 
@@ -25,10 +39,20 @@ def handler(event, context):
         logger.info("User doesn't belong to the specified group, skipping")
         return {"status": "Success"}
 
+    event_name = event['detail']['eventName']
     modified_event = {
         "user_id": user_id,
-        "event_type": event['detail']['eventName']
+        "event_type": event_name,
+        "event_time": event['detail'].get('eventTime') or event.get('time')
     }
+
+    # For group removals, resolve the mapped database role so the target
+    # account can revoke just that role instead of dropping the whole user
+    if event_name == 'RemoveMemberFromGroup':
+        group_id = event['detail']['requestParameters']['groupId']
+        group_ids = json.loads(os.environ.get('IDENTITYSTORE_GROUP_IDS') or '{}')
+        modified_event['group_id'] = group_id
+        modified_event['role_name'] = group_ids.get(group_id)
 
     # Send the event to the target bus
     publish_event(modified_event, target_bus)

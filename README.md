@@ -1,6 +1,478 @@
-# Welcome to SSO sync to Amazon RDS project
+# Welcome to SSO sync to Amazon RDS project (v2 fork)
 
 This solution syncs SSO users from AWS IAM Identity Center to Amazon RDS databases.
+
+## Changes in this fork
+
+This fork hardens the upstream sample for production use. All changes were
+verified end-to-end against Aurora PostgreSQL with real CloudTrail-driven
+events:
+
+1. **Multiple groups per user work on PostgreSQL.** User creation is
+   idempotent and membership in additional groups grants additional roles.
+   Removal from one group revokes only that group's role; the database user
+   is dropped only when the last mapped membership is removed or the user is
+   deleted from Identity Center.
+2. **identitystore API changes sync too.** New EventBridge rules cover
+   `CreateGroupMembership` / `DeleteGroupMembership` / `DeleteUser` from the
+   public identitystore API (CLI, SDK, Terraform), in addition to the
+   console/SCIM (`sso-directory`) events. Membership IDs are tracked in
+   DynamoDB so membership deletions (which carry only a membership ID) can be
+   resolved.
+3. **Robust de-provisioning.** Drops terminate the user's active sessions
+   and reassign owned objects to the provisioner first, so `DROP USER` no
+   longer fails with dependency errors and leaves orphaned active accounts.
+4. **Stale-event fencing.** Delete events older than the user's last
+   successful sync are ignored, closing a race where retried removals could
+   destroy a user re-provisioned moments earlier.
+5. **Scheduled reconciliation.** An hourly Lambda converges the database to
+   Identity Center: initial bulk sync of pre-existing members, healing of
+   missed events, revocation of stale roles, and removal of orphaned managed
+   users. Invoke it manually for onboarding.
+6. **No silent failures.** Executions that exhaust retries land in the SNS
+   notification (now properly formatted) or a `SSO-RDS-Sync-Failed-Events`
+   queue; EventBridge delivery failures dead-letter; CloudWatch alarms cover
+   sync errors and dead letters. Username collisions with unmanaged database
+   users alert instead of silently skipping.
+7. **Hardening.** SQL identifiers are composed safely and validated
+   (identity-provider names are untrusted input); DynamoDB uses on-demand
+   billing with point-in-time recovery.
+8. **MySQL parity.** All of the above works on Aurora MySQL as well:
+   granted roles are activated via `SET DEFAULT ROLE ALL` (previously synced
+   users got inert roles until they ran `SET ROLE` manually), revocation
+   uses `REVOKE IF EXISTS` for idempotency, and drops kill the user's
+   active sessions first. Verified end-to-end against Aurora MySQL 3
+   (IAM-auth login with roles active at connect, selective revocation,
+   session-killing drops, and reconciliation).
+9. **Username changes sync to the database.** A username change in Identity
+   Center (`UpdateUser`, via console/SCIM or the identitystore API) renames
+   the database user in place instead of leaving the renamed identity without
+   access and the old user orphaned. Reconciliation renames rather than
+   orphaning too. If a user already exists under the new name, the old user is
+   deleted (not renamed) and an email alert names the deleted user.
+10. **Centralized, retained logging.** Every component — the Identity
+    Center-side forwarders, the create/delete/update and reconcile functions,
+    and the SNS notifier — logs to a single CloudWatch log group with an
+    explicit retention, instead of scattered per-function groups that never
+    expired.
+11. **Enforced TLS with certificate validation.** Lambda-to-database
+    connections require TLS and validate the server certificate and hostname
+    against the bundled RDS CA (`global-bundle.pem`) — PostgreSQL
+    `sslmode=verify-full`, MySQL `ssl_verify_identity` — closing a gap where
+    the connection set no SSL mode at all.
+12. **Multiple deployments in one account/region.** The stacks can be deployed
+    once per target RDS cluster/instance in the same account and region. Each
+    deployment is namespaced by a short key (prefix) applied to every shared
+    physical name — event buses, queues, SSM parameters, exports, the central
+    log group — and to the stack IDs, so deployments never collide. An empty
+    key reproduces the original un-prefixed names for a single-cluster
+    deployment.
+
+## Fork changes in detail, with examples
+
+The examples below use a user `jane.doe` (Identity Center user ID
+`44c84468-...`), two Identity Center groups `DBA` and `Analytics` mapped via
+`"IAM_IDC_GROUP_NAMES": "DBA,Analytics"`, and matching pre-created database
+roles.
+
+### 1. Multiple groups per user (PostgreSQL)
+
+**Upstream behavior:** adding a user who already has a database account to a
+second mapped group crashed with `role "jane.doe" already exists`, because
+PostgreSQL has no `CREATE USER IF NOT EXISTS` and the handler always ran
+`CREATE USER`. After three failed attempts the event was dropped and the
+second role was never granted.
+
+**Now:** creation is idempotent and existing managed users take a
+grant-only path.
+
+```
+# jane.doe is already in DBA and synced; add her to Analytics:
+aws identitystore create-group-membership \
+  --identity-store-id d-9067eff6d4 \
+  --group-id <analytics-group-id> \
+  --member-id UserId=44c84468-...
+
+# create-user function log:
+#   User already managed by this solution, granting role only
+#   Granting role Analytics to user jane.doe
+
+-- PostgreSQL result (both roles accumulate):
+SELECT ARRAY(SELECT b.rolname FROM pg_auth_members m
+             JOIN pg_roles b ON m.roleid=b.oid WHERE m.member=r.oid)
+FROM pg_roles r WHERE r.rolname='jane.doe';
+--  {rds_iam,DBA,Analytics}
+```
+
+### 2. Group removal revokes a role instead of dropping the user
+
+**Upstream behavior:** removal from *any* mapped group executed `DROP USER`,
+even when the user was still a member of other mapped groups — one group
+change destroyed all of the user's database access.
+
+**Now:** the DynamoDB mapping records which roles the solution granted:
+
+```
+{ "userID": "44c84468-...", "username": "jane.doe",
+  "lastSyncTime": "2026-08-17T09:00:00Z",
+  "roles": { "DBA":       {"groupId": "...", "membershipId": "..."},
+             "Analytics": {"groupId": "...", "membershipId": "..."} } }
+```
+
+Removal from one group revokes only that group's role; the user is dropped
+only when the last mapped role is removed (or the Identity Center user is
+deleted):
+
+```
+# Remove jane.doe from Analytics (console, SCIM, or API):
+#   delete-user function log:
+#     Revoking role Analytics from user jane.doe
+#     User jane.doe still holds mapped roles ['DBA'], keeping the user
+
+# Remove jane.doe from DBA as well:
+#     Revoking role DBA from user jane.doe
+#     No mapped roles left for user jane.doe, dropping the user
+```
+
+Removal events for users this solution never provisioned (e.g. members that
+pre-date deployment) are now a logged no-op instead of an error:
+
+```
+#   User ID 44c84468-... is not managed by this solution, nothing to delete
+```
+
+### 3. Changes made through the identitystore API sync too
+
+**Upstream behavior:** the EventBridge rules only matched CloudTrail events
+from `sso-directory.amazonaws.com`, which the console and SCIM emit. Changes
+made with the CLI, SDKs, or Terraform are logged as
+`identitystore.amazonaws.com` events (`CreateGroupMembership`,
+`DeleteGroupMembership`, `DeleteUser`) and were silently ignored — the
+database never changed and nothing was logged.
+
+**Now:** additional rules match the identitystore API events. Because
+`DeleteGroupMembership` events carry *only* a membership ID (no user or
+group), the create path records `m#<membershipId>` lookup items in DynamoDB
+(resolving the ID via `GetGroupMembershipId` when the event doesn't carry
+it), and the delete path resolves them back to a user and role:
+
+```
+# This now provisions a database user (it did nothing upstream):
+aws identitystore create-group-membership \
+  --identity-store-id d-9067eff6d4 \
+  --group-id <dba-group-id> --member-id UserId=44c84468-...
+
+# And this revokes the DBA role (membership ID resolved from DynamoDB):
+aws identitystore delete-group-membership \
+  --identity-store-id d-9067eff6d4 --membership-id f4489438-...
+```
+
+### 4. De-provisioning survives owned objects and kicks out live sessions
+
+**Upstream behavior (PostgreSQL):** if the user owned any object,
+`DROP USER` failed with `DependentObjectsStillExist`; after three async
+attempts the event was dropped, leaving an orphaned *active* database
+account for a user who had just been de-provisioned. Open connections also
+survived de-provisioning until the user chose to disconnect.
+
+**Now** the drop sequence is:
+
+```sql
+-- 1. terminate the user's active sessions
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'jane.doe';
+-- 2. take membership of the doomed role (RDS provisioner is not a superuser;
+--    PG16 CREATEROLE grants it ADMIN on created roles, not membership)
+GRANT "jane.doe" TO CURRENT_USER;
+-- 3. hand over/clean up everything the user owns
+REASSIGN OWNED BY "jane.doe" TO CURRENT_USER;
+DROP OWNED BY "jane.doe";
+-- 4. now this cannot fail on dependencies
+DROP USER IF EXISTS "jane.doe";
+```
+
+Observable result: a `psql` session held open by the user terminates with
+`FATAL: terminating connection due to administrator command`, and tables the
+user owned belong to `sso_provisioner` afterwards.
+
+### 5. Stale delete events are fenced out (race fix)
+
+**Upstream behavior (observed live):** a failed removal queues async
+retries. If the user is re-added in the meantime, a *stale retry* runs after
+the re-provisioning and deletes the fresh user — Identity Center says the
+user is in the group, the database has no user, and no alarm fires because
+the stale retry "succeeded".
+
+**Now:** forwarders propagate the CloudTrail `eventTime`, the create path
+stores it as `lastSyncTime`, and the delete path drops anything older:
+
+```
+# Timeline that used to corrupt state:
+#   09:54  RemoveMemberFromGroup fails (user not synced yet) -> retries queued
+#   09:56  AddMemberToGroup re-provisions jane.doe (lastSyncTime = 09:56)
+#   09:57  stale retry of the 09:54 removal arrives ->
+#          Ignoring stale delete event for user jane.doe
+#          (event time 09:54:03Z predates last sync 09:56:45Z)
+```
+
+### 6. Scheduled reconciliation (bulk sync + drift healing)
+
+**Upstream behavior:** the solution was purely event-driven — group members
+that existed before deployment were never synced, and any missed or dropped
+event became permanent drift with no way to detect or repair it.
+
+**Now** an hourly Lambda (also invocable manually) converges the database to
+Identity Center. Group names are resolved to IDs at runtime, memberships are
+paginated, unmanaged database users are never touched:
+
+```
+# Initial onboarding of existing group members / manual heal:
+aws lambda invoke --function-name <stack>-reconcileFunction... out.json
+cat out.json
+# {"ensured": 12, "granted": 3, "revoked": 1, "dropped": 2, "collisions": 0}
+#   ensured    - users verified/created with rds_iam (idempotent)
+#   granted    - roles granted that a membership requires but the DB lacked
+#   revoked    - roles recorded in DynamoDB whose membership disappeared
+#   dropped    - managed users with no remaining mapped membership
+#   collisions - name clashes with unmanaged DB users (logged, skipped)
+```
+
+Reconciliation also stamps `lastSyncTime`, so in-flight stale deletes stay
+fenced (see 5).
+
+### 7. No silent failures
+
+**Upstream behavior:** Lambda targets had no dead-letter queues and, unless
+the optional e-mail notification was configured, an execution that exhausted
+its retries vanished. The notification formatter also crashed on the real
+payload shape and always fell back to dumping the raw event. A username
+collision with a pre-existing database user returned *success*, so the
+Identity Center user silently never received access.
+
+**Now:**
+
+* Executions that exhaust retries land in the SNS notification when
+  configured, otherwise in the `SSO-RDS-Sync-Failed-Events` queue (14-day
+  retention, manual redrive after fixing the cause).
+* EventBridge delivery failures dead-letter to `SSO-RDS-Sync-Delivery-DLQ`.
+* CloudWatch alarms fire on sync-function errors, reconciler errors, and
+  dead-lettered events.
+* Collisions raise and alert. Example notification (formatted fields were
+  previously empty):
+
+```
+Subject: SSO to RDS user sync failed
+
+Event type: AddMemberToGroup
+User/membership: jane.doe
+Failure condition: RetriesExhausted
+Function: arn:aws:lambda:...:function:...-createRDSUserFunction...
+Function error: Unhandled (status code 200)
+
+Error message: Database user jane.doe already exists but is not managed
+by this solution; the Identity Center user will not get database access
+until the collision is resolved
+```
+
+### 8. MySQL parity
+
+**Upstream behavior:** granted MySQL roles were inert — a synced user had to
+run `SET ROLE` after every login before their permissions applied. Dropped
+users kept their open connections. Revoking a role a user didn't hold could
+error.
+
+**Now** (all verified on Aurora MySQL 3):
+
+```sql
+-- grant() activates roles at login:
+GRANT 'Analytics' TO 'jane.doe'@'%';
+SET DEFAULT ROLE ALL TO 'jane.doe'@'%';
+
+-- what the user sees on an IAM-auth login, with no SET ROLE:
+SELECT CURRENT_ROLE();   -- `Analytics`@`%`,`DBA`@`%`
+
+-- revoke() is idempotent:
+REVOKE IF EXISTS 'Analytics' FROM 'jane.doe'@'%';
+
+-- drop() kills sessions first (via information_schema.processlist + KILL),
+-- so an open connection dies with:
+--   ERROR 2013 (HY000): Lost connection to MySQL server during query
+DROP USER IF EXISTS 'jane.doe';
+```
+
+The PostgreSQL-specific `REASSIGN OWNED` step has no MySQL equivalent
+because MySQL drops don't fail on owned objects. Note that MySQL leaves
+objects with a dropped `DEFINER` in place (pre-existing MySQL behavior) —
+review views/procedures defined by de-provisioned users.
+
+### 9. Identity Center username changes sync to the database
+
+**Upstream behavior:** there was no rule for `UpdateUser`, so renaming a user
+in Identity Center changed nothing in the database. Because the database
+user's name mirrors the Identity Center username, the renamed identity could
+no longer authenticate (no matching database user), while the *old* database
+user was left behind — still holding `rds_iam` and its roles, still a valid
+login target, and no longer tracked. The hourly reconciler made it worse,
+creating a fresh user under the new name and orphaning the old one.
+
+**Now:** `UpdateUser` rules (both `sso-directory` and the identitystore API)
+forward the change; the update path renames the database user in place,
+preserving its grants and owned objects. If a user under the new name already
+exists (e.g. a race with a group add), the legacy old-named user is dropped
+instead. Reconciliation renames in place too.
+
+```
+# Rename jane.doe -> jane.smith in Identity Center:
+aws identitystore update-user \
+  --identity-store-id d-9067eff6d4 --user-id 44c84468-... \
+  --operations '[{"AttributePath":"userName","AttributeValue":"jane.smith"}]'
+
+# forward-update + update-user function log:
+#   Forwarded update event for user id 44c84468-... (name jane.smith)
+#   Renaming DB user jane.doe to jane.smith
+#   Renamed user id 44c84468-... from jane.doe to jane.smith
+```
+
+```sql
+-- PostgreSQL (rename in place, grants and owned objects preserved):
+ALTER USER "jane.doe" RENAME TO "jane.smith";
+-- MySQL:
+RENAME USER 'jane.doe'@'%' TO 'jane.smith'@'%';
+```
+
+The DynamoDB mapping keeps the stable user ID and is updated to the new
+username; stale update events (older than the recorded `lastSyncTime`) are
+fenced out as in change 5.
+
+**When the new name already exists** (e.g. a group-add or reconcile
+provisioned a user under the new name first), the old user is *deleted*
+instead of renamed. That deletion is not silent — an SNS email alert names
+the deleted user:
+
+```
+Subject: SSO to RDS: old database user deleted after username change
+
+An Identity Center username change was processed. A database user already
+existed under the NEW name, so the OLD database user was DELETED (not renamed).
+
+Deleted OLD database user:  jane.doe
+Retained NEW database user: jane.smith
+Identity Center user ID:    44c84468-...
+
+The deleted user's owned objects were reassigned to the provisioning role
+during the drop. Review whether the old user owned any database objects that
+need reattributing.
+```
+
+The alert requires `NOTIFICATION_EMAIL` to be configured (and its SNS
+subscription confirmed); it is skipped when notifications are disabled. The
+in-VPC functions reach SNS through a dedicated interface VPC endpoint.
+
+### 10. Centralized logging for audit
+
+**Upstream behavior:** each Lambda wrote to its own auto-created
+`/aws/lambda/<function>` log group with no retention (logs never expired),
+and in the intended multi-account layout the Identity Center-side and
+RDS-side logs lived in different accounts — there was no single place to
+audit a sync end-to-end.
+
+**Now:** every component writes to one central CloudWatch log group with an
+explicit retention, so a single sync is visible in one place — the
+Identity Center-side forwarder and the RDS-side function together:
+
+```
+aws logs tail /sso-rds-sync/central --since 5m
+#  ...forward-create-event...  Forwarded create event for user jane.doe
+#  ...createRDSUserFunction...  Created RDS user jane.doe
+#  ...createRDSUserFunction...  Granting role Analytics to user jane.doe
+```
+
+The group name is `/sso-rds-sync/<prefix>/central` (the prefix namespaces
+multiple deployments in one account); retention defaults to 90 days.
+
+### 11. Enforced TLS with certificate validation
+
+**Upstream behavior:** the PostgreSQL connection set no `sslmode`, so the
+Lambda-to-database connection was not required to be encrypted and the
+server certificate was never validated — leaving the IAM-auth session open
+to interception.
+
+**Now:** the RDS global CA bundle (`global-bundle.pem`) ships in the shared
+Lambda layer, and connections require TLS with full certificate and hostname
+validation:
+
+```python
+# PostgreSQL (psycopg2):
+psycopg2.connect(..., sslmode='verify-full', sslrootcert=CERT_PATH)
+# MySQL (mysql-connector-python):
+connector.connect(..., ssl_ca=CERT_PATH,
+                  ssl_verify_cert=True, ssl_verify_identity=True)
+```
+
+`verify-full` / `ssl_verify_identity` validate both the certificate chain
+against the bundled CA and that the hostname matches, so a connection to an
+impostor endpoint fails instead of leaking IAM-auth tokens.
+
+### 12. Multiple deployments (one per cluster) in the same account/region
+
+**Upstream behavior:** every shared resource had a hardcoded physical name —
+the `SSO-RDS-Sync-Target` / `SSO-RDS-Sync-Source` event buses, the SQS queues,
+the SSM parameters, the CloudFormation exports — and the app created exactly
+one set of stacks for a single `RDS_CLUSTER_ID`. Deploying a second time in the
+same account and region collided on all of those names, so one Identity Center
+could not sync to more than one cluster in the same account/region.
+
+**Now** `cdk.json` takes a list of clusters, each with a `key` that prefixes
+every account/region-global name and the stack IDs. Identity Center account
+details are shared; everything else is per cluster:
+
+```json
+"dev": {
+  "IDC_ACCOUNT_ID": "012123456789",
+  "IDC_REGION": "us-east-1",
+  "clusters": [
+    {
+      "key": "",
+      "RDS_ACCOUNT_ID": "123456789012", "RDS_REGION": "us-east-1",
+      "RDS_CLUSTER_ID": "database-1", "RDS_DB_USER": "sso_provisioner",
+      "IAM_IDC_GROUP_NAMES": "DBA,Analytics", "NOTIFICATION_EMAIL": null
+    },
+    {
+      "key": "sales",
+      "RDS_ACCOUNT_ID": "123456789012", "RDS_REGION": "us-east-1",
+      "RDS_CLUSTER_ID": "sales-aurora", "RDS_DB_USER": "sso_provisioner",
+      "IAM_IDC_GROUP_NAMES": "SalesRW,SalesRO", "NOTIFICATION_EMAIL": null
+    }
+  ]
+}
+```
+
+Each cluster gets its own stacks and its own physical resources:
+
+```
+# key ""      -> stacks Outputs, EventBridgeLambdaRDS, EventBridgeSSOLambda, ...
+#               bus SSO-RDS-Sync-Target, log group /sso-rds-sync/central
+# key "sales" -> stacks sales-Outputs, sales-EventBridgeLambdaRDS, ...
+#               bus sales-SSO-RDS-Sync-Target, log group /sso-rds-sync/sales/central
+
+# Deploy the "sales" cluster's set (Outputs first):
+cdk deploy sales-Outputs
+cdk deploy sales-EventBridgeLambdaRDS sales-EventBridgeSSOLambda \
+           sales-LambdaSNSFailureNotificationStack
+```
+
+`key` must be letters/digits and unique across the list. An **empty** key
+(`""`) reproduces the original un-prefixed names, so an existing single-cluster
+deployment is left unchanged (a `cdk diff` shows no differences). Clusters with
+distinct `IAM_IDC_GROUP_NAMES` keep per-cluster access isolation; a group name
+shared across clusters provisions a user to every cluster that maps it.
+
+**Sharing a VPC:** a VPC can only have one gateway route / private-DNS
+interface endpoint per service, so only the first deployment in a given VPC
+should create the identitystore, DynamoDB, and SNS VPC endpoints. Additional
+deployments that share the same VPC must set `"CREATE_VPC_ENDPOINTS": false`
+in their cluster entry and reuse the shared endpoints (they still get their own
+prefixed buses, queues, table, and log group). Leave it unset (default `true`)
+for the first deployment, or when each deployment is in its own VPC/account.
 
 Supported database engines:
 * PostgreSQL
@@ -80,21 +552,31 @@ The `cdk.json` file tells the CDK Toolkit how to execute your app. It is preconf
 
 ```
     "dev": {
-      "RDS_ACCOUNT_ID": "123456789012",
-      "RDS_REGION": "us-west-1",
       "IDC_ACCOUNT_ID": "012123456789",
       "IDC_REGION": "us-east-1",
-      "RDS_CLUSTER_ID": "database-1",
-      "RDS_DB_USER": "sso_provisioner",
-      "IAM_IDC_GROUP_NAMES": "DBA",
-      "NOTIFICATION_EMAIL": null
+      "clusters": [
+        {
+          "key": "",
+          "RDS_ACCOUNT_ID": "123456789012",
+          "RDS_REGION": "us-west-1",
+          "RDS_CLUSTER_ID": "database-1",
+          "RDS_DB_USER": "sso_provisioner",
+          "IAM_IDC_GROUP_NAMES": "DBA",
+          "NOTIFICATION_EMAIL": null
+        }
+      ]
     }
 ```
 
-* `RDS_ACCOUNT_ID` and `RDS_REGION_ID` configure the environment and permissions needed to deploy resources in the RDS account. 
-* `RDS_CLUSTER_ID` is used to identify the database and retrieve necessary details about it, and `RDS_DB_USER` is the user for Lambda function to connect to the database and run create/drop user queries. 
-* `IAM_IDC_GROUP_NAMES` is as comma-separated list of group names. It is used to filter out user groups that need access to the database.
+Identity Center account details are shared across all target clusters; the
+per-cluster settings live in the `clusters` list (add another entry to deploy
+to a second cluster — see change 12):
+
 * `IDC_ACCOUNT_ID` and `IDC_REGION` configure the environment and permissions needed to deploy resources in the IAM Identity Center account.
+* `clusters` is a list with one entry per target RDS cluster/instance. Each entry's `key` is the name prefix for that deployment's stacks and resources (empty string = the original un-prefixed names); keys must be letters/digits and unique.
+* `RDS_ACCOUNT_ID` and `RDS_REGION` configure the environment and permissions needed to deploy resources in the RDS account.
+* `RDS_CLUSTER_ID` is used to identify the database and retrieve necessary details about it, and `RDS_DB_USER` is the user for Lambda function to connect to the database and run create/drop user queries.
+* `IAM_IDC_GROUP_NAMES` is a comma-separated list of group names. It is used to filter out user groups that need access to the database.
 
 You can configure notifications using `NOTIFICATION_EMAIL` variable (`null` means notifications are disabled). When specified, AWS CDK provisions an additional Lambda function and an Amazon SNS topic with the subscription to a specified e-mail address in a separate AWS CDK stack. If the user provisioning fails, Lambda sends the failure details using Lambda destinations. For the e-mail notifications to work, you have to confirm subscription to the Amazon SNS topic.
 

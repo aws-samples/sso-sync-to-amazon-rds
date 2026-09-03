@@ -27,12 +27,16 @@ def handler(event, context):
         logger.info("Not adding user to RDS")
         return {"status": "Success"}
 
+    membership_id = get_membership_id(event['detail'], event_group_id, user_id)
+
     modified_event = {
         "user_name": user_name,
         "user_id": user_id,
         "role_name": role_name,
         "group_id": event_group_id,
-        "event_type": event['detail']['eventName']
+        "membership_id": membership_id,
+        "event_type": event['detail']['eventName'],
+        "event_time": event['detail'].get('eventTime') or event.get('time')
     }
 
     # Send event to the target bus
@@ -58,6 +62,32 @@ def publish_event(modified_event, bus_name):
             ]
         )
 
+def get_membership_id(event_details, group_id, user_id):
+    """
+    Resolves the membership ID for the (group, user) pair. identitystore API
+    events carry it in responseElements; sso-directory (console/SCIM) events
+    don't, so it is fetched from the Identity Store. The membership ID is the
+    only identifier present in DeleteGroupMembership events, so recording it
+    at creation time is what makes API-driven de-provisioning resolvable.
+    Returns None when it cannot be determined (sync continues without it).
+    """
+
+    membership_id = (event_details.get('responseElements') or {}).get('membershipId')
+    if membership_id:
+        return membership_id
+
+    try:
+        client = boto3.client('identitystore')
+        resp = client.get_group_membership_id(
+            IdentityStoreId=event_details['requestParameters']['identityStoreId'],
+            GroupId=group_id,
+            MemberId={'UserId': user_id}
+        )
+        return resp.get('MembershipId')
+    except Exception as err:
+        logger.warning("Could not resolve membership ID: %s", err)
+        return None
+
 def get_user_info(event_details):
     """
     Gets user details from IAM Identity Center using user_id
@@ -65,8 +95,14 @@ def get_user_info(event_details):
     Returns None and user ID otherwise
     """
 
-    # Always adding user to a group (even on user creation)
-    user_id = event_details['requestParameters']['member']['memberId']
+    request_params = event_details['requestParameters']
+
+    # sso-directory AddMemberToGroup nests the user under member.memberId;
+    # identitystore CreateGroupMembership uses memberId.userId
+    if 'member' in request_params:
+        user_id = request_params['member']['memberId']
+    else:
+        user_id = request_params['memberId']['userId']
 
     logger.info("Received new add user to group event with user_id %s", user_id)
 

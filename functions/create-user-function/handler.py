@@ -47,25 +47,33 @@ def handler(event, context):
     if user_exists:
         managed_user = check_if_managed_user(user_id, user_name, DDB_TABLE)
 
-    # If user exists but not managed, don't modify it
+    # If user exists but not managed, don't modify it. This is raised (not
+    # swallowed) so it reaches the failure destination: the Identity Center
+    # user will silently never get database access until an operator
+    # resolves the name collision
     if user_exists and not managed_user:
         logger.error("User already exists in the database, but not managed. Exiting")
-        return {"status": "Success"}
+        raise Exception(f"Database user {user_name} already exists but is not managed "
+                        "by this solution; the Identity Center user will not get "
+                        "database access until the collision is resolved")
 
-    # Safe to delete on rollback by default
-    safe_to_delete = True
-    # Not safe to delete if user already exists
+    # A user that already exists and is managed only needs the new role
+    # granted (e.g. membership in an additional group) - don't recreate it,
+    # and never drop it during rollback
+    fresh_user = not user_exists
+    safe_to_delete = fresh_user
+
     if user_exists and managed_user:
-        logger.warning("User already exists in the database")
-        safe_to_delete = False
+        logger.info("User already managed by this solution, granting role only")
 
-    # Create user in the db
-    try:
-        create_db_user(user_name, executor)
-    except Exception as err:
-        logger.error("Failed to create user in the db")
-        logger.error(err)
-        raise Exception("Failed to create user in the db") from err
+    # Create user in the db (only when it doesn't exist yet)
+    if fresh_user:
+        try:
+            create_db_user(user_name, executor)
+        except Exception as err:
+            logger.error("Failed to create user in the db")
+            logger.error(err)
+            raise Exception("Failed to create user in the db") from err
 
     # Grant role to the user
     try:
@@ -82,16 +90,23 @@ def handler(event, context):
             logger.info("Not safe to rollback. Not deleting the user")
         raise Exception("Failed to grant role") from err
 
-    # Add user mapping to DynamoDB if it doesn't exist
-    if not managed_user:
-        try:
-            create_user_mapping(user_id=user_id, user_name=user_name, ddb_table=DDB_TABLE)
-        # Rollback on error
-        except Exception as err:
+    # Record the mapping and the granted role. Runs for managed users too,
+    # so membership in additional groups accumulates in the roles map and
+    # can later be revoked individually
+    try:
+        upsert_user_mapping(user_id=user_id, user_name=user_name,
+                            role_name=role_name,
+                            group_id=details.get("group_id"),
+                            membership_id=details.get("membership_id"),
+                            event_time=details.get("event_time"),
+                            ddb_table=DDB_TABLE)
+    # Rollback on error
+    except Exception as err:
+        if safe_to_delete:
             logger.info("Rolling back changes")
             rollback(user_name, executor)
-            logger.error(err)
-            raise Exception("Failed to create user in DynamoDB") from err
+        logger.error(err)
+        raise Exception("Failed to record user mapping in DynamoDB") from err
 
     return {"status": "Success"}
 
@@ -168,21 +183,42 @@ def check_if_managed_user(user_id, user_name, ddb_table):
 
     return managed_user
 
-def create_user_mapping(user_id, user_name, ddb_table):
+def upsert_user_mapping(user_id, user_name, role_name, group_id, membership_id,
+                        event_time, ddb_table):
     """
-    Creates user ID to username mapping in DynamoDB
-    Manages DDB connections
+    Creates or updates the user mapping in DynamoDB, recording the granted
+    role in the item's roles map:
+        {userID, username, lastSyncTime, roles: {roleName: {groupId, membershipId?}}}
+    lastSyncTime carries the source event's timestamp and is used to fence
+    out stale delete events (e.g. retries of a failed removal that would
+    otherwise run after a newer re-add and destroy the fresh user).
     Raises exception if not successful
     """
 
-    logger.info("Creating user ID to username mapping in DDB for user %s", user_name)
+    logger.info("Recording role %s for user %s in DDB", role_name, user_name)
 
     try:
-        item = {'userID': user_id, 'username': user_name}
+        resp = ddb_table.get_item(Key={'userID': user_id})
+        item = resp.get('Item') or {'userID': user_id}
+        item['username'] = user_name
+        if event_time:
+            item['lastSyncTime'] = event_time
+        roles = item.get('roles') or {}
+        entry = {'groupId': group_id or 'unknown'}
+        if membership_id:
+            entry['membershipId'] = membership_id
+        roles[role_name] = entry
+        item['roles'] = roles
         ddb_table.put_item(Item=item)
+        # Membership lookup item: lets DeleteGroupMembership events (which
+        # only carry a membership ID) resolve back to this user and role
+        if membership_id:
+            ddb_table.put_item(Item={'userID': f'm#{membership_id}',
+                                     'targetUserID': user_id,
+                                     'roleName': role_name})
     except Exception as err:
         logger.error("Failed to save user mapping to DDB")
         logger.error(err)
         raise Exception("Failed to save user mapping to DDB") from err
 
-    logger.info("Successfully created user ID to username mapping")
+    logger.info("Successfully recorded user mapping")
